@@ -5023,7 +5023,7 @@ def predict_lung_mask(
     output_size=(224, 224),
     threshold=0.5,
     return_details=False,
-    preprocess_mode="vgg16",
+    preprocess_mode="zero_one",
     foreground_channel=1,
 ):
     """
@@ -5033,8 +5033,8 @@ def predict_lung_mask(
       - "zero_one" : RGB normalisé dans [0,1]
       - "zero_255" : RGB brut dans [0,255]
       - "gray_zero_one" : niveaux de gris dans [0,1]
-    Le mode par défaut est seulement une hypothèse de travail pour un encodeur VGG16.
-    Il doit être confirmé avec le notebook d'entraînement.
+    Pour le notebook U-Net fourni : RGB 256x256, resize direct, puis /255.0.
+    Ne pas appliquer preprocess_input VGG16 à ce U-Net : le notebook ne le fait pas.
     """
     import tensorflow as tf
 
@@ -5060,9 +5060,10 @@ def predict_lung_mask(
         elif preprocess_mode != "zero_255":
             raise ValueError(f"Prétraitement inconnu : {preprocess_mode}")
     elif channels == 3:
-        resized = ImageOps.fit(
-            pil_image.convert("RGB"), (width, height),
-            method=Image.Resampling.BILINEAR
+        # Le notebook d'entraînement utilise Image.resize((256,256)) sans crop.
+        # On reproduit ce même comportement pour éviter un décalage de distribution.
+        resized = pil_image.convert("RGB").resize(
+            (width, height), Image.Resampling.BILINEAR
         )
         arr = np.asarray(resized, dtype=np.float32)
         if preprocess_mode == "vgg16":
@@ -5206,7 +5207,7 @@ def _norm01(arr):
 
 def create_lung_gradcam(
     pil_image, target_class="PNEUMONIA", style="maquette",
-    unet_preprocess_mode="vgg16"
+    unet_preprocess_mode="zero_one"
 ):
     """
     Grad-CAM PRO :
@@ -5757,19 +5758,13 @@ elif page == "Analyse patient":
         # Le prétraitement doit reproduire celui du notebook d'entraînement.
         # Pour un encodeur VGG16, preprocess_input est une hypothèse de départ,
         # mais elle doit être confirmée avant toute utilisation clinique.
-        preprocess_labels = {
-            "VGG16 preprocess_input (à confirmer)": "vgg16",
-            "Normalisation RGB [0,1]": "zero_one",
-            "RGB brut [0,255]": "zero_255",
-        }
-        selected_preprocess_label = st.selectbox(
-            "Prétraitement d'entrée U-Net",
-            list(preprocess_labels.keys()),
-            index=0,
-            help="Choisir exactement le prétraitement utilisé lors de l'entraînement du U-Net. "
-                 "Ce choix ne remplace pas la vérification du notebook."
+        # Prétraitement verrouillé sur le pipeline réellement utilisé dans le notebook.
+        # U-Net : RGB 256x256, resize direct, float32 / 255.0.
+        unet_preprocess_mode = "zero_one"
+        st.info(
+            "Prétraitement U-Net appliqué : RGB 256 × 256, redimensionnement direct, "
+            "normalisation [0,1] par division par 255 — conforme au notebook d'entraînement."
         )
-        unet_preprocess_mode = preprocess_labels[selected_preprocess_label]
 
         # Le modèle est interrogé avec le prétraitement sélectionné ; aucun masque
         # artificiel n'est affiché si les probabilités ne permettent pas une segmentation.
@@ -6103,6 +6098,18 @@ elif page == "Paramètres":
             unet_for_info = load_lung_unet(str(lung_path))
             st.write(f"**Entrée U-Net réelle :** {unet_for_info.input_shape}")
             st.write(f"**Sortie U-Net réelle :** {unet_for_info.output_shape}")
+            expected_in = (None, 256, 256, 3)
+            expected_out = (None, 256, 256, 1)
+            if tuple(unet_for_info.input_shape) != expected_in:
+                st.error(
+                    f"Attention : entrée U-Net différente du notebook : "
+                    f"{unet_for_info.input_shape} (attendu {expected_in})."
+                )
+            if tuple(unet_for_info.output_shape) != expected_out:
+                st.error(
+                    f"Attention : sortie U-Net différente du notebook : "
+                    f"{unet_for_info.output_shape} (attendu {expected_out})."
+                )
         except Exception as model_info_error:
             st.error(f"Impossible d'inspecter le modèle U-Net : {model_info_error}")
     st.warning(
