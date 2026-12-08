@@ -4855,10 +4855,8 @@ def image_from_blob(blob):
 
 
 def display_pulmo_image(image, caption=None):
-    """Encode explicitement les images en PNG avant leur affichage Streamlit.
-
-    Cela évite les problèmes d'encodage/transport de certaines images PIL
-    ou tableaux NumPy dans le composant d'affichage.
+    """Affiche une image avec la même méthode HTML/base64 que les vues fonctionnelles
+    de l'accueil et de la validation médicale.
     """
     if image is None:
         st.warning("Image indisponible.")
@@ -4879,8 +4877,20 @@ def display_pulmo_image(image, caption=None):
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
-    st.image(buffer.getvalue(), caption=caption, output_format="PNG",
-             use_container_width=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    caption_html = (
+        f"<div style='color:#a9c8f5;font-size:12px;margin-top:8px'>{caption}</div>"
+        if caption else ""
+    )
+    st.markdown(
+        "<div style='width:100%;text-align:center'>"
+        f"<img src='data:image/png;base64,{encoded}' "
+        "style='display:block;width:100%;height:auto;max-height:620px;"
+        "object-fit:contain;border-radius:10px;background:#020916' "
+        "alt='Visualisation radiologique'>"
+        f"{caption_html}</div>",
+        unsafe_allow_html=True,
+    )
 
 def pil_to_b64(img, fmt="JPEG"):
     buf = io.BytesIO()
