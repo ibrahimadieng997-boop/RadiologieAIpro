@@ -5023,28 +5023,26 @@ def predict_lung_mask(
     output_size=(224, 224),
     threshold=0.5,
     return_details=False,
+    preprocess_mode="vgg16",
+    foreground_channel=1,
 ):
     """
-    Produit un masque pulmonaire à partir de la sortie U-Net.
-
-    - respecte les dimensions d'entrée du modèle ;
-    - conserve l'entrée RGB en [0,255] pour le modèle VGG16 décrit
-      dans le projet (prétraitement supposé intégré au modèle) ;
-    - accepte une sortie sigmoid/probabilités ou des logits ;
-    - accepte une sortie binaire à 1 canal ou softmax à 2 canaux ;
-    - redimensionne les probabilités avant le seuillage ;
-    - refuse explicitement un masque vide ou manifestement aberrant.
-
-    Le mode return_details=True renvoie (mask_float, diagnostics).
+    Prédit un masque pulmonaire sans inventer de segmentation.
+    preprocess_mode doit correspondre AU prétraitement du notebook d'entraînement :
+      - "vgg16" : preprocess_input VGG16 (RGB, valeurs initiales 0..255)
+      - "zero_one" : RGB normalisé dans [0,1]
+      - "zero_255" : RGB brut dans [0,255]
+      - "gray_zero_one" : niveaux de gris dans [0,1]
+    Le mode par défaut est seulement une hypothèse de travail pour un encodeur VGG16.
+    Il doit être confirmé avec le notebook d'entraînement.
     """
+    import tensorflow as tf
+
     input_shape = lung_model.input_shape
     if isinstance(input_shape, list):
         if len(input_shape) != 1:
-            raise ValueError(
-                f"U-Net multi-entrées non pris en charge automatiquement : {input_shape}"
-            )
+            raise ValueError(f"U-Net multi-entrées non pris en charge : {input_shape}")
         input_shape = input_shape[0]
-
     if len(input_shape) != 4:
         raise ValueError(f"Forme d'entrée U-Net inattendue : {input_shape}")
 
@@ -5056,92 +5054,93 @@ def predict_lung_mask(
         resized = pil_image.convert("L").resize(
             (width, height), Image.Resampling.BILINEAR
         )
-        x = np.asarray(resized, dtype=np.float32)[None, ..., None] / 255.0
+        arr = np.asarray(resized, dtype=np.float32)[..., None]
+        if preprocess_mode in ("zero_one", "gray_zero_one", "vgg16"):
+            arr = arr / 255.0
+        elif preprocess_mode != "zero_255":
+            raise ValueError(f"Prétraitement inconnu : {preprocess_mode}")
     elif channels == 3:
         resized = ImageOps.fit(
-            pil_image.convert("RGB"),
-            (width, height),
-            method=Image.Resampling.BILINEAR,
+            pil_image.convert("RGB"), (width, height),
+            method=Image.Resampling.BILINEAR
         )
-        # Pour ce modèle U-Net-VGG16, le prétraitement VGG16 est annoncé
-        # comme intégré au réseau : ne pas appliquer preprocess_input ici.
-        x = np.asarray(resized, dtype=np.float32)[None, ...]
+        arr = np.asarray(resized, dtype=np.float32)
+        if preprocess_mode == "vgg16":
+            from tensorflow.keras.applications.vgg16 import preprocess_input
+            arr = preprocess_input(arr.copy())
+        elif preprocess_mode == "zero_one":
+            arr = arr / 255.0
+        elif preprocess_mode == "zero_255":
+            pass
+        elif preprocess_mode == "gray_zero_one":
+            raise ValueError("Le mode niveaux de gris exige une entrée U-Net à 1 canal.")
+        else:
+            raise ValueError(f"Prétraitement inconnu : {preprocess_mode}")
     else:
-        raise ValueError(
-            f"Entrée U-Net non prise en charge : {channels} canaux."
-        )
+        raise ValueError(f"Entrée U-Net à {channels} canaux non prise en charge.")
 
+    x = np.expand_dims(arr.astype(np.float32), axis=0)
     raw = lung_model.predict(x, verbose=0)
 
     if isinstance(raw, dict):
         if not raw:
-            raise ValueError("La sortie du modèle U-Net est un dictionnaire vide.")
+            raise ValueError("Sortie U-Net vide.")
         raw = next(iter(raw.values()))
     elif isinstance(raw, (list, tuple)):
         if not raw:
             raise ValueError("Le modèle U-Net n'a retourné aucune sortie.")
         raw = raw[0]
 
-    pred = np.asarray(raw, dtype=np.float32)
+    raw_array = np.asarray(raw, dtype=np.float32)
+    pred = raw_array
     if pred.ndim == 4:
         if pred.shape[0] != 1:
             raise ValueError(f"Batch U-Net inattendu : {pred.shape}")
         pred = pred[0]
-
     if pred.ndim == 3:
         if pred.shape[-1] == 1:
             pred = pred[..., 0]
         elif pred.shape[-1] == 2:
-            # Convention softmax binaire : canal 1 = classe foreground.
-            pred = pred[..., 1]
+            if foreground_channel not in (0, 1):
+                raise ValueError("foreground_channel doit valoir 0 ou 1.")
+            pred = pred[..., foreground_channel]
         else:
             raise ValueError(
-                f"Sortie U-Net à {pred.shape[-1]} classes non interprétable "
-                "sans connaître l'ordre des classes."
+                f"Sortie U-Net à {pred.shape[-1]} canaux : ordre des classes inconnu."
             )
-
     if pred.ndim != 2:
-        raise ValueError(f"Sortie U-Net inattendue : forme {pred.shape}.")
-
+        raise ValueError(f"Sortie U-Net inattendue : {pred.shape}")
     if not np.isfinite(pred).all():
-        raise ValueError("La sortie U-Net contient des NaN ou des valeurs infinies.")
+        raise ValueError("La sortie U-Net contient NaN ou des valeurs infinies.")
 
-    raw_min = float(pred.min())
-    raw_max = float(pred.max())
-    raw_mean = float(pred.mean())
-
-    # Si la sortie sort de [0,1], elle est considérée comme des logits.
-    # On applique alors sigmoid au lieu de clipper les logits à 0/1.
+    raw_min, raw_max, raw_mean = float(pred.min()), float(pred.max()), float(pred.mean())
+    # Une sortie sigmoid est déjà une probabilité. Une sortie linéaire/logit
+    # doit être explicitement identifiée par le développeur, pas devinée ici.
     if raw_min < 0.0 or raw_max > 1.0:
+        activation = "sortie hors [0,1] : interprétation sigmoid appliquée (à confirmer)"
         pred = 1.0 / (1.0 + np.exp(-np.clip(pred, -50.0, 50.0)))
-        activation_interpretation = "logits convertis par sigmoid"
     else:
-        pred = np.clip(pred, 0.0, 1.0)
-        activation_interpretation = "probabilités déjà comprises entre 0 et 1"
+        activation = "valeurs dans [0,1]"
 
-    # Redimensionner les probabilités flottantes avant le seuillage évite
-    # la perte d'information liée à une conversion prématurée en uint8.
     prob_img = Image.fromarray(pred.astype(np.float32), mode="F")
     prob_img = prob_img.resize(output_size, Image.Resampling.BILINEAR)
-    probabilities = np.clip(
-        np.asarray(prob_img, dtype=np.float32), 0.0, 1.0
-    )
-
+    probabilities = np.clip(np.asarray(prob_img, dtype=np.float32), 0.0, 1.0)
     mask = (probabilities >= float(threshold)).astype(np.uint8)
 
-    # Fermeture légère uniquement : l'ouverture pouvait supprimer de petites
-    # structures et aggraver artificiellement une couverture déjà faible.
     try:
         import cv2
-        kernel = np.ones((3, 3), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
+        )
     except ImportError:
         pass
 
     coverage = float(mask.mean())
     diagnostics = {
+        "preprocessing": preprocess_mode,
         "input_shape": tuple(x.shape),
-        "output_shape": tuple(np.asarray(raw).shape),
+        "model_input_shape": tuple(input_shape),
+        "output_shape": tuple(raw_array.shape),
         "raw_min": raw_min,
         "raw_max": raw_max,
         "raw_mean": raw_mean,
@@ -5150,29 +5149,26 @@ def predict_lung_mask(
         "prob_mean": float(probabilities.mean()),
         "threshold": float(threshold),
         "coverage": coverage,
-        "activation": activation_interpretation,
+        "activation_interpretation": activation,
+        "foreground_channel": foreground_channel if len(input_shape) == 4 else None,
     }
 
-    # Un masque vide ne doit jamais être présenté comme une segmentation.
-    # La borne basse est volontairement moins stricte que l'ancienne (8%).
+    # Ne jamais forcer artificiellement un masque si la prédiction est vide.
     if coverage < 0.01 or coverage > 0.90:
         raise ValueError(
             "Masque U-Net non exploitable : "
             f"couverture={coverage:.2%}, "
-            f"probabilités=[{diagnostics['prob_min']:.4f}, "
-            f"{diagnostics['prob_max']:.4f}], "
-            f"moyenne={diagnostics['prob_mean']:.4f}, "
+            f"probabilités=[{diagnostics['prob_min']:.6f}, "
+            f"{diagnostics['prob_max']:.6f}], "
+            f"moyenne={diagnostics['prob_mean']:.6f}, "
             f"seuil={threshold:.2f}, "
-            f"sortie brute=[{raw_min:.4f}, {raw_max:.4f}] "
-            f"({activation_interpretation}). "
-            "Vérifiez le prétraitement d'entraînement, l'activation de sortie "
-            "et les masques de référence."
+            f"sortie brute=[{raw_min:.6f}, {raw_max:.6f}], "
+            f"prétraitement={preprocess_mode}. "
+            "Ne pas abaisser arbitrairement le seuil : vérifier le notebook "
+            "d'entraînement, l'encodage des masques et le bon fichier .keras."
         )
-
     mask_float = mask.astype(np.float32)
-    if return_details:
-        return mask_float, diagnostics
-    return mask_float
+    return (mask_float, diagnostics) if return_details else mask_float
 
 
 @st.cache_resource(show_spinner="Préparation du Grad-CAM Pro...")
@@ -5208,7 +5204,10 @@ def _norm01(arr):
     return arr / (arr.max() + 1e-8)
 
 
-def create_lung_gradcam(pil_image, target_class="PNEUMONIA", style="maquette"):
+def create_lung_gradcam(
+    pil_image, target_class="PNEUMONIA", style="maquette",
+    unet_preprocess_mode="vgg16"
+):
     """
     Grad-CAM PRO :
       - LayerCAM (poids par pixel, plus précis que Grad-CAM) sur block3/4/5_conv3 puis fusion multi-échelle ;
@@ -5292,7 +5291,8 @@ def create_lung_gradcam(pil_image, target_class="PNEUMONIA", style="maquette"):
     if lung_model is not None:
         try:
             lung_mask = predict_lung_mask(
-                pil_image, lung_model, output_size=(224, 224), threshold=0.5
+                pil_image, lung_model, output_size=(224, 224), threshold=0.5,
+                preprocess_mode=unet_preprocess_mode
             )
             segmentation_status = "U-Net"
         except Exception as unet_exc:
@@ -5754,7 +5754,25 @@ elif page == "Analyse patient":
         gradcam_overlay = None
         cam_error = None
 
-        # U-Net fourni : entrée 256x256x3 ; sortie sigmoid du masque pulmonaire.
+        # Le prétraitement doit reproduire celui du notebook d'entraînement.
+        # Pour un encodeur VGG16, preprocess_input est une hypothèse de départ,
+        # mais elle doit être confirmée avant toute utilisation clinique.
+        preprocess_labels = {
+            "VGG16 preprocess_input (à confirmer)": "vgg16",
+            "Normalisation RGB [0,1]": "zero_one",
+            "RGB brut [0,255]": "zero_255",
+        }
+        selected_preprocess_label = st.selectbox(
+            "Prétraitement d'entrée U-Net",
+            list(preprocess_labels.keys()),
+            index=0,
+            help="Choisir exactement le prétraitement utilisé lors de l'entraînement du U-Net. "
+                 "Ce choix ne remplace pas la vérification du notebook."
+        )
+        unet_preprocess_mode = preprocess_labels[selected_preprocess_label]
+
+        # Le modèle est interrogé avec le prétraitement sélectionné ; aucun masque
+        # artificiel n'est affiché si les probabilités ne permettent pas une segmentation.
         try:
             unet_path = find_lung_model()
             if unet_path is not None:
@@ -5765,6 +5783,7 @@ elif page == "Analyse patient":
                     output_size=(224, 224),
                     threshold=0.5,
                     return_details=True,
+                    preprocess_mode=unet_preprocess_mode,
                 )
                 st.session_state["unet_diagnostics"] = unet_diagnostics
                 mask_image = Image.fromarray((mask * 255).astype(np.uint8), mode="L")
@@ -5793,7 +5812,8 @@ elif page == "Analyse patient":
         try:
             target_class = "PNEUMONIA" if label == "PNEUMONIA" else "NORMAL"
             _, gradcam_overlay, _, cam_segmentation_status = create_lung_gradcam(
-                pil, target_class, style="precis"
+                pil, target_class, style="precis",
+                unet_preprocess_mode=unet_preprocess_mode
             )
             if cam_segmentation_status == "U-Net":
                 segmentation_status = "U-Net chargé"
@@ -6077,8 +6097,18 @@ elif page == "Paramètres":
     st.write(f"**Classificateur VGG16 :** {model_path.name if model_path else 'Non installé'}")
     lung_path = find_lung_model()
     st.write(f"**Segmentation U-Net :** {lung_path.name if lung_path else 'Non installé'}")
-    st.write("**Classification :** VGG16, entrée 224×224×3, sortie sigmoid binaire.")
-    st.write("**Segmentation :** U-Net + encodeur VGG16, entrée 256×256×3, masque sigmoid.")
+    st.write("**Classification :** le modèle chargé détermine les dimensions et la sortie réelles.")
+    if lung_path:
+        try:
+            unet_for_info = load_lung_unet(str(lung_path))
+            st.write(f"**Entrée U-Net réelle :** {unet_for_info.input_shape}")
+            st.write(f"**Sortie U-Net réelle :** {unet_for_info.output_shape}")
+        except Exception as model_info_error:
+            st.error(f"Impossible d'inspecter le modèle U-Net : {model_info_error}")
+    st.warning(
+        "Le prétraitement U-Net doit être identique à celui du notebook d'entraînement. "
+        "Le choix VGG16 preprocess_input n'est pas une validation du modèle."
+    )
     st.warning("Avant déploiement hospitalier, remplacez SQLite local par une base sécurisée, activez HTTPS/MFA et configurez les sauvegardes.")
 
 # --------------------------- FOOTER ---------------------------
