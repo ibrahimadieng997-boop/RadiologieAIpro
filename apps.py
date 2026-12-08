@@ -4853,6 +4853,35 @@ def image_from_blob(blob):
     except Exception:
         return None
 
+
+def display_pulmo_image(image, caption=None):
+    """Encode explicitement les images en PNG avant leur affichage Streamlit.
+
+    Cela évite les problèmes d'encodage/transport de certaines images PIL
+    ou tableaux NumPy dans le composant d'affichage.
+    """
+    if image is None:
+        st.warning("Image indisponible.")
+        return
+
+    if isinstance(image, np.ndarray):
+        array = np.asarray(image)
+        if array.dtype != np.uint8:
+            if np.issubdtype(array.dtype, np.floating):
+                array = np.nan_to_num(array, nan=0.0, posinf=255.0, neginf=0.0)
+                if array.max(initial=0) <= 1.0:
+                    array = array * 255.0
+            array = np.clip(array, 0, 255).astype(np.uint8)
+        image = Image.fromarray(array)
+
+    if not isinstance(image, Image.Image):
+        raise TypeError(f"Format d'image non pris en charge : {type(image).__name__}")
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    st.image(buffer.getvalue(), caption=caption, output_format="PNG",
+             use_container_width=True)
+
 def pil_to_b64(img, fmt="JPEG"):
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format=fmt, quality=92)
@@ -5821,13 +5850,13 @@ elif page == "Analyse patient":
         with v1:
             with st.container(border=True):
                 st.markdown("**A · Radiographie originale**")
-                st.image(original_224, use_container_width=True)
+                display_pulmo_image(original_224)
                 st.caption("Image source adaptée au format du classificateur.")
         with v2:
             with st.container(border=True):
                 st.markdown("**B · Masque de segmentation U-Net**")
                 if mask_image is not None:
-                    st.image(mask_image, use_container_width=True)
+                    display_pulmo_image(mask_image)
                     st.caption("Blanc : pixels inclus dans le masque prédit ; noir : arrière-plan.")
                 else:
                     st.warning("Masque indisponible. Vérifiez le modèle U-Net et son format d’entrée.")
@@ -5837,7 +5866,7 @@ elif page == "Analyse patient":
             with st.container(border=True):
                 st.markdown("**C · Segmentation superposée**")
                 if segmentation_overlay is not None:
-                    st.image(segmentation_overlay, use_container_width=True)
+                    display_pulmo_image(segmentation_overlay)
                     st.caption("Superposition cyan du masque U-Net sur la radiographie.")
                 else:
                     st.info("Disponible après chargement correct du modèle U-Net.")
@@ -5845,7 +5874,7 @@ elif page == "Analyse patient":
             with st.container(border=True):
                 st.markdown("**D · Grad-CAM – Explication VGG16**")
                 if gradcam_overlay is not None:
-                    st.image(gradcam_overlay, use_container_width=True)
+                    display_pulmo_image(gradcam_overlay)
                     st.caption(
                         "Les activations colorées indiquent les régions ayant contribué "
                         "à la classe ciblée ; elles ne constituent pas des lésions confirmées."
