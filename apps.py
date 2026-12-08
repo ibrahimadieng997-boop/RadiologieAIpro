@@ -6485,45 +6485,6 @@ def image_from_blob(blob):
     except Exception:
         return None
 
-
-def display_pulmo_image(image, caption=None):
-    """Affiche une image avec la même méthode HTML/base64 que les vues fonctionnelles
-    de l'accueil et de la validation médicale.
-    """
-    if image is None:
-        st.warning("Image indisponible.")
-        return
-
-    if isinstance(image, np.ndarray):
-        array = np.asarray(image)
-        if array.dtype != np.uint8:
-            if np.issubdtype(array.dtype, np.floating):
-                array = np.nan_to_num(array, nan=0.0, posinf=255.0, neginf=0.0)
-                if array.max(initial=0) <= 1.0:
-                    array = array * 255.0
-            array = np.clip(array, 0, 255).astype(np.uint8)
-        image = Image.fromarray(array)
-
-    if not isinstance(image, Image.Image):
-        raise TypeError(f"Format d'image non pris en charge : {type(image).__name__}")
-
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    caption_html = (
-        f"<div style='color:#a9c8f5;font-size:12px;margin-top:8px'>{caption}</div>"
-        if caption else ""
-    )
-    st.markdown(
-        "<div style='width:100%;text-align:center'>"
-        f"<img src='data:image/png;base64,{encoded}' "
-        "style='display:block;width:100%;height:auto;max-height:620px;"
-        "object-fit:contain;border-radius:10px;background:#020916' "
-        "alt='Visualisation radiologique'>"
-        f"{caption_html}</div>",
-        unsafe_allow_html=True,
-    )
-
 def pil_to_b64(img, fmt="JPEG"):
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format=fmt, quality=92)
@@ -6688,117 +6649,6 @@ def find_lung_model():
     return None
 
 
-def clean_lung_binary_mask(binary_mask, keep_components=2):
-    """
-    Nettoyage morphologique prudent du masque binaire U-Net.
-    - fermeture légère des petites discontinuités ;
-    - ouverture légère des petits artefacts ;
-    - conservation des deux plus grandes composantes (si elles existent) ;
-    - remplissage des trous internes lorsque SciPy est disponible.
-
-    Ce post-traitement ne remplace pas une validation par masques annotés.
-    """
-    mask = (np.asarray(binary_mask) > 0).astype(np.uint8)
-    if mask.ndim != 2:
-        raise ValueError(f"Masque binaire attendu en 2D, reçu : {mask.shape}")
-
-    try:
-        import cv2
-        close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
-
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            mask.astype(np.uint8), connectivity=8
-        )
-        if count > 1:
-            component_ids = list(range(1, count))
-            component_ids.sort(
-                key=lambda idx: int(stats[idx, cv2.CC_STAT_AREA]),
-                reverse=True
-            )
-            largest_area = int(stats[component_ids[0], cv2.CC_STAT_AREA])
-            min_area = max(12, int(mask.size * 0.0015), int(largest_area * 0.08))
-            kept = [
-                idx for idx in component_ids[:keep_components]
-                if int(stats[idx, cv2.CC_STAT_AREA]) >= min_area
-            ]
-            if kept:
-                mask = np.isin(labels, kept).astype(np.uint8)
-    except ImportError:
-        # Sans OpenCV, conserver le masque brut plutôt que d'appliquer
-        # un nettoyage approximatif qui pourrait déformer l'anatomie.
-        pass
-
-    try:
-        from scipy import ndimage
-        mask = ndimage.binary_fill_holes(mask > 0).astype(np.uint8)
-    except Exception:
-        pass
-
-    return mask
-
-
-def segmentation_metrics(y_true, y_pred, threshold=0.5, smooth=1e-7):
-    """
-    Calcule Dice et IoU entre un masque de référence annoté et une prédiction.
-    Les deux masques doivent représenter la même image et avoir la même taille.
-    Cette fonction ne peut pas être utilisée sans masque de référence fiable.
-    """
-    true_mask = np.asarray(y_true) > 0.5
-    pred_array = np.asarray(y_pred)
-    pred_mask = pred_array >= threshold if pred_array.dtype.kind == "f" else pred_array > 0
-    if true_mask.shape != pred_mask.shape:
-        raise ValueError(
-            f"Dimensions différentes : référence {true_mask.shape}, "
-            f"prédiction {pred_mask.shape}"
-        )
-    intersection = float(np.logical_and(true_mask, pred_mask).sum())
-    total_true = float(true_mask.sum())
-    total_pred = float(pred_mask.sum())
-    dice = (2.0 * intersection + smooth) / (total_true + total_pred + smooth)
-    union = float(np.logical_or(true_mask, pred_mask).sum())
-    iou = (intersection + smooth) / (union + smooth)
-    return {"dice": float(dice), "iou": float(iou)}
-
-
-def _shift_image_no_wrap(batch_array, dy, dx):
-    """Translate une image BHWC sans réinjecter les pixels par l'autre bord."""
-    src = np.asarray(batch_array)
-    shifted = np.zeros_like(src)
-    h, w = src.shape[1:3]
-
-    src_y0, src_y1 = max(0, -dy), min(h, h - dy)
-    dst_y0, dst_y1 = max(0, dy), min(h, h + dy)
-    src_x0, src_x1 = max(0, -dx), min(w, w - dx)
-    dst_x0, dst_x1 = max(0, dx), min(w, w + dx)
-
-    if src_y1 > src_y0 and src_x1 > src_x0:
-        shifted[:, dst_y0:dst_y1, dst_x0:dst_x1, :] = (
-            src[:, src_y0:src_y1, src_x0:src_x1, :]
-        )
-    return shifted
-
-
-def _shift_map_no_wrap(array_2d, dy, dx):
-    """Annule une translation sans effet de rebouclage sur les bords."""
-    src = np.asarray(array_2d)
-    shifted = np.zeros_like(src)
-    h, w = src.shape
-
-    src_y0, src_y1 = max(0, dy), min(h, h + dy)
-    dst_y0, dst_y1 = max(0, -dy), min(h, h - dy)
-    src_x0, src_x1 = max(0, dx), min(w, w + dx)
-    dst_x0, dst_x1 = max(0, -dx), min(w, w - dx)
-
-    if src_y1 > src_y0 and src_x1 > src_x0:
-        shifted[dst_y0:dst_y1, dst_x0:dst_x1] = (
-            src[src_y0:src_y1, src_x0:src_x1]
-        )
-    return shifted
-
-
 def predict_lung_mask(
     pil_image,
     lung_model,
@@ -6908,11 +6758,17 @@ def predict_lung_mask(
     prob_img = Image.fromarray(pred.astype(np.float32), mode="F")
     prob_img = prob_img.resize(output_size, Image.Resampling.BILINEAR)
     probabilities = np.clip(np.asarray(prob_img, dtype=np.float32), 0.0, 1.0)
-    raw_binary_mask = (probabilities >= float(threshold)).astype(np.uint8)
-    raw_coverage = float(raw_binary_mask.mean())
-    mask = clean_lung_binary_mask(raw_binary_mask, keep_components=2)
-    coverage = float(mask.mean())
+    mask = (probabilities >= float(threshold)).astype(np.uint8)
 
+    try:
+        import cv2
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)
+        )
+    except ImportError:
+        pass
+
+    coverage = float(mask.mean())
     diagnostics = {
         "preprocessing": preprocess_mode,
         "input_shape": tuple(x.shape),
@@ -6925,13 +6781,9 @@ def predict_lung_mask(
         "prob_max": float(probabilities.max()),
         "prob_mean": float(probabilities.mean()),
         "threshold": float(threshold),
-        "coverage_before_cleanup": raw_coverage,
         "coverage": coverage,
-        "postprocessing": "fermeture/ouverture légères + composantes principales + remplissage des trous (si disponible)",
         "activation_interpretation": activation,
-        "foreground_channel": (
-            foreground_channel if pred.ndim == 3 and pred.shape[-1] == 2 else None
-        ),
+        "foreground_channel": foreground_channel if len(input_shape) == 4 else None,
     }
 
     # Ne jamais forcer artificiellement un masque si la prédiction est vide.
@@ -7030,9 +6882,7 @@ def create_lung_gradcam(
     eps = 1e-6
 
     for k, (dy, dx) in enumerate(shifts):
-        # Translation sans rebouclage : évite de déplacer des pixels d'un bord
-        # vers le bord opposé, ce qui créait des activations artificielles.
-        shifted = _shift_image_no_wrap(input_array, dy, dx)
+        shifted = np.roll(input_array, shift=(dy, dx), axis=(1, 2))
         x = tf.convert_to_tensor(shifted)
         with tf.GradientTape() as tape:
             c3, c4, c5, out = grad_model(x, training=False)
@@ -7059,20 +6909,13 @@ def create_lung_gradcam(
             layercam = tf.nn.relu(tf.reduce_sum(tf.nn.relu(grad) * act, axis=-1))[0].numpy()
             cam_sum += w * _resize_float(_norm01(layercam))
         # on remet la carte dans le repère de l'image d'origine
-        cam_sum = _shift_map_no_wrap(cam_sum, dy, dx)
+        cam_sum = np.roll(cam_sum, shift=(-dy, -dx), axis=(0, 1))
         fused += cam_sum / len(shifts)
 
-    # ---- 2. Lissage spatial modéré de la carte d'activation ----
+    # ---- 2. Lissage léger ----
     heat = _norm01(fused)
-    try:
-        import cv2
-        heat = cv2.GaussianBlur(heat.astype(np.float32), (0, 0), sigmaX=3.0, sigmaY=3.0)
-    except ImportError:
-        blurred = Image.fromarray(np.uint8(heat * 255)).filter(
-            ImageFilter.GaussianBlur(radius=3.0)
-        )
-        heat = np.asarray(blurred, dtype=np.float32) / 255.0
-    heat = _norm01(heat)
+    blurred = Image.fromarray(np.uint8(heat * 255)).filter(ImageFilter.GaussianBlur(radius=(6.0 if style == "maquette" else 2.0)))
+    heat = np.asarray(blurred, dtype=np.float32) / 255.0
 
     # ---- 3. Masque pulmonaire ----
     # Grad-CAM VGG16 reste calculable même si U-Net est absent ou défaillant.
@@ -7105,15 +6948,13 @@ def create_lung_gradcam(
         raise ValueError("Aucun champ pulmonaire détecté.")
     heat = heat * lung_mask
 
-    # ---- 4. Normalisation robuste dans les champs pulmonaires ----
+    # ---- 4. Normalisation robuste dans les poumons ----
     values = heat[inside]
-    low = float(np.percentile(values, 20))
-    high = float(np.percentile(values, 99.5))
+    low = float(np.percentile(values, 5 if style == "maquette" else 50))
+    high = float(np.percentile(values, 99.7))
     heat = np.clip((heat - low) / max(high - low, 1e-6), 0, 1)
-    # Courbe douce : conserve les activations significatives sans créer
-    # de petits foyers artificiellement saturés.
-    heat = np.power(heat, 0.90 if style == "precis" else 1.05)
-    heat = heat * inside.astype(np.float32)
+    if style == "maquette":
+        heat = np.power(heat, 1.25)
 
     # ---- 5. Palette thermique ----
     palette = np.array([
@@ -7130,11 +6971,8 @@ def create_lung_gradcam(
     if style == "maquette":
         alpha = ((0.42 + 0.46 * heat) * lung_mask)[..., None]
     else:
-        # Opacité progressive : transitions plus douces, toujours limitée
-        # au masque pulmonaire utilisé pour cette visualisation.
-        t = np.clip((heat - 0.12) / 0.58, 0, 1)
-        smooth_t = t * t * (3.0 - 2.0 * t)
-        alpha = (smooth_t * 0.78 * inside.astype(np.float32))[..., None]
+        t = np.clip((heat - 0.25) / 0.35, 0, 1)
+        alpha = (t * t * (3 - 2 * t) * 0.80 * lung_mask)[..., None]
     base = np.asarray(original.convert("RGB"), dtype=np.float32)
     overlay = base * (1 - alpha) + color_map * alpha
 
@@ -7536,9 +7374,8 @@ elif page == "Analyse patient":
         st.markdown("### 02 · Laboratoire de visualisation multimodale")
         st.caption(
             "Quatre vues de la même radiographie : image source, masque U-Net "
-            "avec nettoyage morphologique prudent, contour anatomique et carte "
-            "Grad-CAM VGG16 lissée. Ces traitements visuels ne remplacent pas "
-            "une évaluation sur des masques de référence."
+            "(si exploitable), superposition anatomique et carte Grad-CAM VGG16 "
+            "(calculée indépendamment de la segmentation)."
         )
 
         original_224 = ImageOps.fit(
@@ -7578,28 +7415,12 @@ elif page == "Analyse patient":
                 st.session_state["unet_diagnostics"] = unet_diagnostics
                 mask_image = Image.fromarray((mask * 255).astype(np.uint8), mode="L")
                 base = np.asarray(original_224, dtype=np.float32)
-                alpha = (mask[..., None] * 0.30).astype(np.float32)
+                alpha = (mask[..., None] * 0.38).astype(np.float32)
                 cyan = np.zeros_like(base)
-                cyan[..., 1] = 205
-                cyan[..., 2] = 245
-                overlay_array = base * (1.0 - alpha) + cyan * alpha
-
-                # Contour fin pour mieux lire les limites du masque.
-                try:
-                    import cv2
-                    boundary = cv2.morphologyEx(
-                        mask.astype(np.uint8),
-                        cv2.MORPH_GRADIENT,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-                    ) > 0
-                    overlay_array[boundary] = (
-                        0.20 * overlay_array[boundary] + 0.80 * np.array([235, 250, 255])
-                    )
-                except ImportError:
-                    pass
-
+                cyan[..., 1] = 220
+                cyan[..., 2] = 255
                 segmentation_overlay = Image.fromarray(
-                    np.clip(overlay_array, 0, 255).astype(np.uint8)
+                    np.clip(base * (1.0 - alpha) + cyan * alpha, 0, 255).astype(np.uint8)
                 )
                 segmentation_status = "U-Net chargé"
         except Exception as exc:
@@ -7632,13 +7453,13 @@ elif page == "Analyse patient":
         with v1:
             with st.container(border=True):
                 st.markdown("**A · Radiographie originale**")
-                display_pulmo_image(original_224)
+                st.image(original_224, use_container_width=True)
                 st.caption("Image source adaptée au format du classificateur.")
         with v2:
             with st.container(border=True):
                 st.markdown("**B · Masque de segmentation U-Net**")
                 if mask_image is not None:
-                    display_pulmo_image(mask_image)
+                    st.image(mask_image, use_container_width=True)
                     st.caption("Blanc : pixels inclus dans le masque prédit ; noir : arrière-plan.")
                 else:
                     st.warning("Masque indisponible. Vérifiez le modèle U-Net et son format d’entrée.")
@@ -7648,18 +7469,18 @@ elif page == "Analyse patient":
             with st.container(border=True):
                 st.markdown("**C · Segmentation superposée**")
                 if segmentation_overlay is not None:
-                    display_pulmo_image(segmentation_overlay)
-                    st.caption("Masque U-Net nettoyé et contour fin superposés à la radiographie ; qualité anatomique à confirmer.")
+                    st.image(segmentation_overlay, use_container_width=True)
+                    st.caption("Superposition cyan du masque U-Net sur la radiographie.")
                 else:
                     st.info("Disponible après chargement correct du modèle U-Net.")
         with v4:
             with st.container(border=True):
                 st.markdown("**D · Grad-CAM – Explication VGG16**")
                 if gradcam_overlay is not None:
-                    display_pulmo_image(gradcam_overlay)
+                    st.image(gradcam_overlay, use_container_width=True)
                     st.caption(
-                        "Carte d'activation VGG16 lissée et limitée au champ pulmonaire "
-                        "estimé ; elle explique la prédiction et ne confirme aucune lésion."
+                        "Les activations colorées indiquent les régions ayant contribué "
+                        "à la classe ciblée ; elles ne constituent pas des lésions confirmées."
                     )
                 else:
                     st.warning(f"Grad-CAM indisponible : {cam_error or 'Erreur inconnue'}")
@@ -7712,224 +7533,47 @@ elif page == "Validation médicale":
     if not can_validate():
         st.error("Accès réservé au rôle Radiologue / Médecin.")
         st.stop()
-
     st.title("🛡️ Validation médicale")
-    st.caption("Le médecin examine séparément l'image, la segmentation U-Net et l'explication Grad-CAM avant de consigner sa décision.")
-
+    st.caption("Le médecin examine le résultat IA et consigne sa décision.")
     rows = get_exams("WHERE status='À valider'")
     if not rows:
         st.success("Aucune analyse en attente.")
-
     for r in rows:
-        with st.expander(
-            f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}",
-            expanded=False
-        ):
-            im = image_from_blob(r["image_blob"])
-            col1, col2 = st.columns([1.55, 1], gap="large")
-
+        with st.expander(f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}"):
+            col1, col2 = st.columns([1.5,1], gap="large")
             with col1:
-                st.markdown("#### Imagerie de l'examen")
-                if im is None:
-                    st.error("L'image originale de cet examen est indisponible.")
-                else:
-                    # Trois vues distinctes : original, masque U-Net, Grad-CAM.
-                    img_a, img_b = st.columns(2, gap="medium")
-                    with img_a:
-                        st.markdown("**Radiographie originale**")
-                        display_pulmo_image(im)
-
-                    with img_b:
-                        st.markdown("**Explication Grad-CAM VGG16**")
-                        try:
-                            target_class = (
-                                "PNEUMONIA"
-                                if r["ai_result"] == "PNEUMONIA"
-                                else "NORMAL"
-                            )
-                            _, overlay_cam, _, cam_status = create_lung_gradcam(
-                                im, target_class, style="precis",
-                                unet_preprocess_mode="zero_one"
-                            )
-                            display_pulmo_image(overlay_cam)
-                            st.caption(
-                                "Carte d'activation liée à la prédiction VGG16. "
-                                "Elle ne constitue pas une preuve de lésion."
-                            )
-                        except Exception as cam_error:
-                            st.warning(f"Grad-CAM indisponible : {cam_error}")
-
-                    st.markdown("**Segmentation anatomique U-Net**")
+                im = image_from_blob(r["image_blob"])
+                if im:
                     try:
-                        unet_path_validation = find_lung_model()
-                        if unet_path_validation is None:
-                            st.warning("Modèle U-Net introuvable : masque non disponible.")
-                        else:
-                            unet_validation = load_lung_unet(str(unet_path_validation))
-                            validation_mask, validation_diag = predict_lung_mask(
-                                im,
-                                unet_validation,
-                                output_size=(224, 224),
-                                threshold=0.5,
-                                return_details=True,
-                                preprocess_mode="zero_one"
-                            )
-                            mask_preview = Image.fromarray(
-                                (validation_mask * 255).astype(np.uint8), mode="L"
-                            )
-                            original_preview = ImageOps.fit(
-                                im.convert("RGB"), (224, 224),
-                                method=Image.Resampling.LANCZOS
-                            )
-                            base = np.asarray(original_preview, dtype=np.float32)
-                            alpha = (validation_mask[..., None] * 0.30).astype(np.float32)
-                            cyan = np.zeros_like(base)
-                            cyan[..., 1] = 205
-                            cyan[..., 2] = 245
-                            overlay_array = base * (1.0 - alpha) + cyan * alpha
-
-                            try:
-                                import cv2
-                                boundary = cv2.morphologyEx(
-                                    validation_mask.astype(np.uint8),
-                                    cv2.MORPH_GRADIENT,
-                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-                                ) > 0
-                                overlay_array[boundary] = (
-                                    0.20 * overlay_array[boundary]
-                                    + 0.80 * np.array([235, 250, 255])
-                                )
-                            except ImportError:
-                                pass
-
-                            overlay_preview = Image.fromarray(
-                                np.clip(overlay_array, 0, 255).astype(np.uint8)
-                            )
-                            mask_col, overlay_col = st.columns(2, gap="medium")
-                            with mask_col:
-                                st.caption("Masque binaire prédit")
-                                display_pulmo_image(mask_preview)
-                            with overlay_col:
-                                st.caption("Masque superposé à la radiographie")
-                                display_pulmo_image(overlay_preview)
-
-                            st.caption(
-                                f"Couverture du masque après post-traitement : "
-                                f"{validation_diag.get('coverage', 0) * 100:.1f}% "
-                                "des pixels. Cette mesure n'est pas un score Dice "
-                                "et ne valide pas l'exactitude anatomique."
-                            )
-                    except Exception as unet_error:
-                        st.warning(f"Segmentation U-Net indisponible : {unet_error}")
-
-                    with st.expander("Diagnostic technique des modèles"):
-                        st.write(f"Résultat VGG16 enregistré : **{r['ai_result']}**")
-                        st.write(
-                            "Score VGG16 enregistré : "
-                            f"**{(r['probability'] or 0) * 100:.1f}%**"
+                        target_class = "PNEUMONIA" if r["ai_result"] == "PNEUMONIA" else "NORMAL"
+                        original_cam, overlay_cam, cam_probability, segmentation_status = create_lung_gradcam(
+                            im, target_class, style="maquette"
                         )
+                        render_gradcam_pair(original_cam, overlay_cam)
                         st.caption(
-                            "Le score du classificateur n'est pas une probabilité "
-                            "clinique calibrée. La carte Grad-CAM explique une "
-                            "contribution du modèle, pas une lésion confirmée."
+                            "Grad-CAM met en évidence les régions ayant contribué à la prédiction ; "
+                            "ce n'est ni une segmentation anatomique garantie ni une lésion confirmée."
+                            + ("" if segmentation_status == "U-Net" else
+                               f" {segmentation_status}.")
                         )
-
+                    except Exception as cam_error:
+                        st.image(im, caption="Radiographie originale", use_container_width=True)
+                        st.warning(f"Grad-CAM indisponible : {cam_error}")
             with col2:
-                st.markdown("#### Résultat algorithmique")
-                st.write(f"**Résultat IA :** {r['ai_result'] or 'Non disponible'}")
-                st.write(
-                    f"**Score VGG16 :** {(r['probability'] or 0) * 100:.1f}%"
-                )
-                st.caption(
-                    "Résultat algorithmique indicatif, à interpréter avec l'image "
-                    "et le contexte clinique."
-                )
-
-                st.markdown("#### Conclusion du médecin")
-                corrected = st.selectbox(
-                    "Conclusion médicale *",
-                    ["— Sélectionner une conclusion —", "NORMAL", "PNEUMONIA", "Indéterminé"],
-                    index=0,
-                    key=f"corr_v2_{r['id']}"
-                )
-                observations = st.text_area(
-                    "Observations anatomiques",
-                    key=f"anatomy_v2_{r['id']}",
-                    placeholder=(
-                        "Décrire les observations radiologiques pertinentes, "
-                        "les limites de l'image ou les éléments à contrôler..."
-                    ),
-                    height=110
-                )
-                comment = st.text_area(
-                    "Commentaire du médecin",
-                    key=f"comment_v2_{r['id']}",
-                    placeholder="Ajouter le commentaire ou la justification médicale...",
-                    height=100
-                )
-                action = st.radio(
-                    "Décision sur l'examen",
-                    ["Valider", "À revoir", "Rejeter"],
-                    index=1,
-                    horizontal=True,
-                    key=f"action_v2_{r['id']}"
-                )
-                confirm_review = st.checkbox(
-                    "Je confirme avoir examiné personnellement les images et les informations de cet examen.",
-                    key=f"confirm_v2_{r['id']}"
-                )
-
-                if st.button(
-                    "Enregistrer la décision médicale",
-                    key=f"save_v2_{r['id']}",
-                    type="primary",
-                    use_container_width=True
-                ):
-                    if corrected == "— Sélectionner une conclusion —":
-                        st.error("Veuillez sélectionner une conclusion médicale avant de continuer.")
-                    elif not confirm_review:
-                        st.error("Veuillez confirmer l'examen personnel des images.")
-                    else:
-                        status = {
-                            "Valider": "Validé",
-                            "À revoir": "À revoir",
-                            "Rejeter": "Rejeté"
-                        }[action]
-
-                        # Le schéma existant possède un seul champ doctor_comment.
-                        # On y conserve les observations et le commentaire avec des libellés.
-                        stored_comment_parts = []
-                        if observations.strip():
-                            stored_comment_parts.append(
-                                "OBSERVATIONS ANATOMIQUES :\n" + observations.strip()
-                            )
-                        if comment.strip():
-                            stored_comment_parts.append(
-                                "COMMENTAIRE DU MÉDECIN :\n" + comment.strip()
-                            )
-                        stored_comment = "\n\n".join(stored_comment_parts)
-
-                        with db() as con:
-                            con.execute(
-                                """UPDATE exams
-                                   SET status=?, doctor_comment=?, corrected_result=?,
-                                       validated_by=?, validated_at=?
-                                   WHERE id=?""",
-                                (
-                                    status,
-                                    stored_comment,
-                                    corrected,
-                                    USER["id"],
-                                    datetime.now().isoformat(timespec="seconds"),
-                                    r["id"]
-                                )
-                            )
-                        audit(
-                            "Validation médicale",
-                            f"RA-{r['id']} : {status} / {corrected}"
-                        )
-                        st.success("Décision médicale enregistrée.")
-                        st.rerun()
+                st.write(f"**Résultat IA :** {r['ai_result']}")
+                st.write(f"**Confiance IA :** {(r['probability'] or 0)*100:.1f}%")
+                corrected = st.selectbox("Conclusion médicale", ["NORMAL","PNEUMONIA","Indéterminé"], key=f"corr_{r['id']}")
+                comment = st.text_area("Commentaire du médecin", key=f"comment_{r['id']}")
+                action = st.radio("Décision", ["Valider","À revoir","Rejeter"], horizontal=True, key=f"action_{r['id']}")
+                if st.button("Enregistrer la décision", key=f"save_{r['id']}", type="primary"):
+                    status = {"Valider":"Validé","À revoir":"À revoir","Rejeter":"Rejeté"}[action]
+                    with db() as con:
+                        con.execute("""UPDATE exams SET status=?,doctor_comment=?,corrected_result=?,
+                            validated_by=?,validated_at=? WHERE id=?""",
+                            (status, comment, corrected, USER["id"], datetime.now().isoformat(timespec="seconds"), r["id"]))
+                    audit("Validation médicale", f"RA-{r['id']} : {status} / {corrected}")
+                    st.success("Décision médicale enregistrée.")
+                    st.rerun()
 
 elif page == "Galerie":
     st.title("🖼️ Galerie des radiographies")
