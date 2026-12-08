@@ -6191,6 +6191,7 @@ MODEL_CANDIDATES = [
     APP_DIR / "modele_vgg16.keras",
     APP_DIR / "artifacts" / "model.keras",
     APP_DIR / "artifacts" / "modele_vgg16.keras",
+    APP_DIR / "RadiologyAI_VGG16(3).keras",
 ]
 LUNG_MODEL_CANDIDATES = [
     APP_DIR / "PULMOVISION_UNET_VGG16.keras",
@@ -6199,6 +6200,7 @@ LUNG_MODEL_CANDIDATES = [
     APP_DIR / "lung_unet_vgg16.keras",
     APP_DIR / "artifacts" / "lung_unet.keras",
     APP_DIR / "lung_unet.keras",
+    APP_DIR / "PULMOVISION_UNET_VGG16(2).keras",
 ]
 PROFILE_PATH = ASSET_DIR / "profil_medecin.png"
 HERO_PATH = ASSET_DIR / "hero_poumon.jpg"
@@ -6694,9 +6696,7 @@ def predict_lung_mask(
     elif channels == 3:
         # Le notebook d'entraînement utilise Image.resize((256,256)) sans crop.
         # On reproduit ce même comportement pour éviter un décalage de distribution.
-        resized = pil_image.convert("RGB").resize(
-            (width, height), Image.Resampling.BILINEAR
-        )
+        resized = pil_image.convert("RGB").resize((width, height))
         arr = np.asarray(resized, dtype=np.float32)
         if preprocess_mode == "vgg16":
             from tensorflow.keras.applications.vgg16 import preprocess_input
@@ -6783,7 +6783,7 @@ def predict_lung_mask(
         "threshold": float(threshold),
         "coverage": coverage,
         "activation_interpretation": activation,
-        "foreground_channel": foreground_channel if len(input_shape) == 4 else None,
+        "foreground_channel": foreground_channel if pred.ndim == 3 and pred.shape[-1] == 2 else None,
     }
 
     # Ne jamais forcer artificiellement un masque si la prédiction est vide.
@@ -6837,129 +6837,96 @@ def _norm01(arr):
     return arr / (arr.max() + 1e-8)
 
 
+
 def create_lung_gradcam(
-    pil_image, target_class="PNEUMONIA", style="maquette",
+    pil_image, target_class="PNEUMONIA", style="precis",
     unet_preprocess_mode="zero_one"
 ):
-    """
-    Grad-CAM PRO :
-      - LayerCAM (poids par pixel, plus précis que Grad-CAM) sur block3/4/5_conv3 puis fusion multi-échelle ;
-      - gradient calculé sur le LOGIT (évite la saturation du sigmoid) ;
-      - Test-Time Augmentation (petits décalages) pour stabiliser la carte ;
-      - restriction au champ pulmonaire (U-Net si disponible, sinon masque approximatif) ;
-      - affichage SANS voile : seules les zones réellement activées sont colorées ;
-      - contour blanc de la zone la plus activée + localisation (côté / hauteur).
-    style="maquette" : rendu identique à la maquette (voile bleu sur les deux poumons,
-    dégradé cyan > vert > jaune > orange > rouge sur le foyer, sans contour).
-    style="precis"   : rendu sans voile, avec contour blanc de la zone la plus activée.
-    Retour : image originale, overlay, probabilité pneumonie, statut de segmentation.
-    Les détails de la zone sont dans st.session_state["cam_info"].
-    """
+    """LayerCAM multi-échelle VGG16, sans décalage circulaire ni masque inventé."""
     import tensorflow as tf
 
     model_path = find_model()
     if model_path is None:
         raise FileNotFoundError("Modèle VGG16 introuvable.")
 
+    grad_model = load_multi_grad_model(str(model_path))
+    input_array, original = prepare_vgg_input(pil_image)
+    x = tf.convert_to_tensor(input_array)
+    eps = tf.keras.backend.epsilon()
+
+    # Une seule passe conserve exactement le repère spatial de l'image.
+    with tf.GradientTape() as tape:
+        c3, c4, c5, out = grad_model(x, training=False)
+        n_outputs = int(out.shape[-1])
+        if n_outputs == 1:
+            p_pneumonia = tf.clip_by_value(out[:, 0], eps, 1.0 - eps)
+            score = (tf.math.log(p_pneumonia) if target_class == "PNEUMONIA"
+                     else tf.math.log(1.0 - p_pneumonia))
+        elif n_outputs == 2:
+            class_index = 1 if target_class == "PNEUMONIA" else 0
+            p_class = tf.clip_by_value(out[:, class_index], eps, 1.0)
+            p_pneumonia = out[:, 1]
+            score = tf.math.log(p_class)
+        else:
+            raise ValueError("Le modèle doit avoir une sortie sigmoid ou softmax à 2 classes.")
+
+    acts = [c3, c4, c5]
+    grads = tape.gradient(score, acts)
+    if any(g is None for g in grads):
+        raise ValueError("Gradients indisponibles pour une couche convolutionnelle.")
+
+    cam = np.zeros((224, 224), dtype=np.float32)
+    for act, grad, weight in zip(acts, grads, [0.25, 0.35, 0.40]):
+        local = tf.nn.relu(tf.reduce_sum(tf.nn.relu(grad) * act, axis=-1))[0].numpy()
+        cam += weight * _resize_float(_norm01(local), 224)
+
+    heat = _norm01(cam)
+    heat_img = Image.fromarray(np.uint8(np.clip(heat, 0, 1) * 255))
+    heat = np.asarray(
+        heat_img.filter(ImageFilter.GaussianBlur(radius=2.2 if style == "precis" else 3.5)),
+        dtype=np.float32
+    ) / 255.0
+
+    # Restreindre la carte au masque U-Net seulement si le modèle produit
+    # réellement un masque exploitable. Aucun masque elliptique de substitution.
+    segmentation_status = "Grad-CAM non restreint : U-Net indisponible"
+    lung_mask = None
     lung_path = find_lung_model()
-    lung_model = None
-    lung_model_load_error = None
     if lung_path is not None:
         try:
             lung_model = load_lung_unet(str(lung_path))
-        except Exception as unet_load_exc:
-            # Une erreur de chargement U-Net ne doit pas empêcher Grad-CAM VGG16.
-            lung_model_load_error = str(unet_load_exc)
-
-    grad_model = load_multi_grad_model(str(model_path))
-    input_array, original = prepare_vgg_input(pil_image)
-
-    # ---- 1. LayerCAM multi-couches + TTA (décalages de quelques pixels) ----
-    shifts = [(0, 0), (8, 0), (-8, 0), (0, 8), (0, -8)]
-    layer_weights = [0.25, 0.35, 0.40]            # détail fin -> sémantique
-    fused = np.zeros((224, 224), dtype=np.float32)
-    probability = None
-    eps = 1e-6
-
-    for k, (dy, dx) in enumerate(shifts):
-        shifted = np.roll(input_array, shift=(dy, dx), axis=(1, 2))
-        x = tf.convert_to_tensor(shifted)
-        with tf.GradientTape() as tape:
-            c3, c4, c5, out = grad_model(x, training=False)
-            if int(out.shape[-1]) == 1:
-                p = out[:, 0]
-                pneu_prob = p
-                logit = tf.math.log(p + eps) - tf.math.log(1.0 - p + eps)
-                score = logit if target_class == "PNEUMONIA" else -logit
-            elif int(out.shape[-1]) == 2:
-                idx = 1 if target_class == "PNEUMONIA" else 0
-                p = out[:, idx]
-                pneu_prob = out[:, 1]
-                score = tf.math.log(p + eps) - tf.math.log(1.0 - p + eps)
-            else:
-                raise ValueError("Le modèle doit avoir une sortie sigmoid ou softmax à 2 classes.")
-        grads = tape.gradient(score, [c3, c4, c5])
-        if any(g is None for g in grads):
-            raise ValueError("Gradients indisponibles pour une couche convolutionnelle.")
-        if probability is None:
-            probability = float(pneu_prob.numpy().reshape(-1)[0])
-
-        cam_sum = np.zeros((224, 224), dtype=np.float32)
-        for act, grad, w in zip([c3, c4, c5], grads, layer_weights):
-            layercam = tf.nn.relu(tf.reduce_sum(tf.nn.relu(grad) * act, axis=-1))[0].numpy()
-            cam_sum += w * _resize_float(_norm01(layercam))
-        # on remet la carte dans le repère de l'image d'origine
-        cam_sum = np.roll(cam_sum, shift=(-dy, -dx), axis=(0, 1))
-        fused += cam_sum / len(shifts)
-
-    # ---- 2. Lissage léger ----
-    heat = _norm01(fused)
-    blurred = Image.fromarray(np.uint8(heat * 255)).filter(ImageFilter.GaussianBlur(radius=(6.0 if style == "maquette" else 2.0)))
-    heat = np.asarray(blurred, dtype=np.float32) / 255.0
-
-    # ---- 3. Masque pulmonaire ----
-    # Grad-CAM VGG16 reste calculable même si U-Net est absent ou défaillant.
-    # Le masque géométrique n'est utilisé que pour limiter visuellement la
-    # carte Grad-CAM ; il ne doit jamais être présenté comme une segmentation.
-    if lung_model is not None:
-        try:
-            lung_mask = predict_lung_mask(
-                pil_image, lung_model, output_size=(224, 224), threshold=0.5,
-                preprocess_mode=unet_preprocess_mode
+            # Prédire le masque dans les coordonnées de l'image source, puis
+            # appliquer exactement le même ImageOps.fit que le prétraitement VGG16.
+            source_mask = predict_lung_mask(
+                pil_image, lung_model,
+                output_size=(pil_image.width, pil_image.height),
+                threshold=0.5, preprocess_mode=unet_preprocess_mode
             )
-            segmentation_status = "U-Net"
-        except Exception as unet_exc:
-            lung_mask = lung_region_mask(224, 224)
-            segmentation_status = (
-                "Masque thoracique approximatif — U-Net indisponible : "
-                f"{str(unet_exc)[:220]}"
+            mask_pil = Image.fromarray((source_mask > 0.5).astype(np.uint8) * 255, mode="L")
+            mask_vgg = ImageOps.fit(
+                mask_pil, (224, 224), method=Image.Resampling.NEAREST
             )
-    else:
-        lung_mask = lung_region_mask(224, 224)
-        if lung_model_load_error:
-            segmentation_status = (
-                "Masque thoracique approximatif — échec chargement U-Net : "
-                f"{lung_model_load_error[:220]}"
-            )
-        else:
-            segmentation_status = "Masque thoracique approximatif — modèle U-Net absent"
-    inside = lung_mask > 0.5
-    if not inside.any():
-        raise ValueError("Aucun champ pulmonaire détecté.")
-    heat = heat * lung_mask
+            lung_mask = (np.asarray(mask_vgg, dtype=np.uint8) > 0).astype(np.float32)
+            if float(np.mean(lung_mask)) < 0.01:
+                raise ValueError("Masque U-Net vide.")
+            segmentation_status = "Grad-CAM limité au masque U-Net prédit, recalé au cadrage VGG16"
+        except Exception as exc:
+            lung_mask = None
+            segmentation_status = f"Grad-CAM non restreint : U-Net non exploitable ({str(exc)[:120]})"
 
-    # ---- 4. Normalisation robuste dans les poumons ----
-    values = heat[inside]
-    low = float(np.percentile(values, 5 if style == "maquette" else 50))
-    high = float(np.percentile(values, 99.7))
-    heat = np.clip((heat - low) / max(high - low, 1e-6), 0, 1)
-    if style == "maquette":
-        heat = np.power(heat, 1.25)
+    inside = lung_mask > 0.5 if lung_mask is not None else np.ones_like(heat, dtype=bool)
+    if lung_mask is not None:
+        heat *= inside.astype(np.float32)
+    vals = heat[inside]
+    if vals.size == 0 or float(vals.max()) <= 1e-8:
+        raise ValueError("Carte d'activation vide pour cette image.")
 
-    # ---- 5. Palette thermique ----
+    low, high = float(np.percentile(vals, 45)), float(np.percentile(vals, 99.5))
+    heat = np.clip((heat - low) / max(high - low, 1e-6), 0, 1) ** 1.15
+
     palette = np.array([
-        [0, 30, 160], [0, 90, 255], [0, 200, 255],
-        [40, 230, 120], [255, 235, 0], [255, 120, 0], [200, 0, 10]
+        [0, 40, 180], [0, 100, 255], [0, 205, 255],
+        [30, 225, 135], [255, 235, 0], [255, 125, 0], [205, 0, 20]
     ], dtype=np.float32)
     scaled = heat * (len(palette) - 1)
     i0 = np.floor(scaled).astype(np.int32)
@@ -6967,49 +6934,35 @@ def create_lung_gradcam(
     frac = (scaled - i0)[..., None]
     color_map = palette[i0] * (1 - frac) + palette[i1] * frac
 
-    # ---- 6. Opacité progressive : pas de voile, seulement les vraies activations ----
-    if style == "maquette":
-        alpha = ((0.42 + 0.46 * heat) * lung_mask)[..., None]
-    else:
-        t = np.clip((heat - 0.25) / 0.35, 0, 1)
-        alpha = (t * t * (3 - 2 * t) * 0.80 * lung_mask)[..., None]
+    alpha = (np.clip((heat - 0.12) / 0.55, 0, 1) ** 1.15 * 0.72)[..., None]
     base = np.asarray(original.convert("RGB"), dtype=np.float32)
     overlay = base * (1 - alpha) + color_map * alpha
 
-    # ---- 7. Contour de la zone la plus activée ----
-    zone = (heat >= 0.55) & inside
-    zone_img = Image.fromarray(zone.astype(np.uint8) * 255)
-    edge = (np.asarray(zone_img.filter(ImageFilter.MaxFilter(5)), dtype=np.int16)
-            - np.asarray(zone_img.filter(ImageFilter.MinFilter(3)), dtype=np.int16)) > 0
-    if style != "maquette":
-        overlay[edge] = overlay[edge] * 0.15 + np.array([255, 255, 255], dtype=np.float32) * 0.85
-    overlay = np.clip(overlay, 0, 255).astype(np.uint8)
+    hot = (heat >= 0.62) & inside
+    hot_img = Image.fromarray(hot.astype(np.uint8) * 255)
+    edge = (
+        np.asarray(hot_img.filter(ImageFilter.MaxFilter(5)), dtype=np.int16)
+        - np.asarray(hot_img.filter(ImageFilter.MinFilter(3)), dtype=np.int16)
+    ) > 0
+    if style == "precis":
+        overlay[edge] = 0.12 * overlay[edge] + 0.88 * np.array([255, 255, 255], dtype=np.float32)
 
-    # ---- 8. Localisation textuelle (convention radiologique : gauche de l'image = côté droit du patient) ----
+    probability = float(p_pneumonia.numpy().reshape(-1)[0])
     info = None
-    if target_class == "PNEUMONIA" and zone.any():
-        yy, xx = np.nonzero(zone)
-        wts = heat[yy, xx]
-        cx = float(np.average(xx, weights=wts))
-        cy = float(np.average(yy, weights=wts))
-        left_mass = float(wts[xx < 112].sum()) / float(wts.sum())
-        if 0.25 <= left_mass <= 0.75:
-            side = "Atteinte bilatérale"
-        elif left_mass > 0.75:
-            side = "Poumon droit du patient"
-        else:
-            side = "Poumon gauche du patient"
-        rows_in = np.nonzero(inside.any(axis=1))[0]
-        rel = (cy - rows_in.min()) / max(rows_in.max() - rows_in.min(), 1)
-        level = "zone supérieure" if rel < 0.33 else "zone moyenne" if rel < 0.66 else "zone inférieure"
+    if hot.any():
+        yy, xx = np.nonzero(hot)
+        weights = heat[yy, xx]
+        cy = float(np.average(yy, weights=weights))
+        rows = np.where(inside.any(axis=1))[0]
+        rel_y = ((cy - rows.min()) / max(float(rows.max() - rows.min()), 1.0)) if rows.size else 0.5
+        level = "tiers supérieur" if rel_y < 1/3 else "tiers moyen" if rel_y < 2/3 else "tiers inférieur"
         info = {
-            "zone": f"{side} · {level}",
-            "area": 100.0 * float(zone.sum()) / float(inside.sum()),
-            "cx": cx, "cy": cy,
+            "zone": f"Activations principales : {level}",
+            "area": 100.0 * float(hot.sum()) / max(float(inside.sum()), 1.0),
+            "cx": float(np.average(xx, weights=weights)), "cy": cy
         }
     st.session_state["cam_info"] = info
-
-    return original, Image.fromarray(overlay), probability, segmentation_status
+    return original, Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8)), probability, segmentation_status
 
 
 def build_medical_pdf(exam_row):
@@ -7368,212 +7321,370 @@ elif page == "Analyse patient":
             except Exception as exc:
                 st.error(f"Impossible de traiter cette image : {exc}")
 
+
     if "last_exam_result" in st.session_state:
         label, confidence, pil = st.session_state["last_exam_result"]
         st.markdown("---")
-        st.markdown("### 02 · Laboratoire de visualisation multimodale")
+        st.markdown("### 02 · Laboratoire d’imagerie multimodale")
         st.caption(
-            "Quatre vues de la même radiographie : image source, masque U-Net "
-            "(si exploitable), superposition anatomique et carte Grad-CAM VGG16 "
-            "(calculée indépendamment de la segmentation)."
+            "Segmentation anatomique prédite par U-Net et carte d’activation VGG16 : "
+            "deux visualisations distinctes qui ne doivent pas être confondues."
         )
 
-        original_224 = ImageOps.fit(
-            pil.convert("RGB"), (224, 224), method=Image.Resampling.LANCZOS
-        )
-        mask_image = None
-        segmentation_overlay = None
-        segmentation_status = "Indisponible"
-        gradcam_overlay = None
-        cam_error = None
+        unet_preprocess_mode = "zero_one"  # conforme au notebook fourni
+        mask_image = segmentation_overlay = contour_overlay = gradcam_overlay = None
+        unet_diagnostics = {}
+        cam_status = "Indisponible"
 
-        # Le prétraitement doit reproduire celui du notebook d'entraînement.
-        # Pour un encodeur VGG16, preprocess_input est une hypothèse de départ,
-        # mais elle doit être confirmée avant toute utilisation clinique.
-        # Prétraitement verrouillé sur le pipeline réellement utilisé dans le notebook.
-        # U-Net : RGB 256x256, resize direct, float32 / 255.0.
-        unet_preprocess_mode = "zero_one"
-        st.info(
-            "Prétraitement U-Net appliqué : RGB 256 × 256, redimensionnement direct, "
-            "normalisation [0,1] par division par 255 — conforme au notebook d'entraînement."
-        )
-
-        # Le modèle est interrogé avec le prétraitement sélectionné ; aucun masque
-        # artificiel n'est affiché si les probabilités ne permettent pas une segmentation.
         try:
             unet_path = find_lung_model()
-            if unet_path is not None:
-                unet_model = load_lung_unet(str(unet_path))
-                mask, unet_diagnostics = predict_lung_mask(
-                    pil,
-                    unet_model,
-                    output_size=(224, 224),
-                    threshold=0.5,
-                    return_details=True,
-                    preprocess_mode=unet_preprocess_mode,
+            if unet_path is None:
+                raise FileNotFoundError("Modèle U-Net introuvable.")
+            unet_model = load_lung_unet(str(unet_path))
+            # Le modèle reçoit 256x256 comme à l'entraînement ; le masque est
+            # ensuite remis aux dimensions exactes de l'image originale.
+            mask, unet_diagnostics = predict_lung_mask(
+                pil, unet_model, output_size=(pil.width, pil.height),
+                threshold=0.5, return_details=True,
+                preprocess_mode=unet_preprocess_mode
+            )
+            st.session_state["unet_diagnostics"] = unet_diagnostics
+            mask_u8 = (mask > 0.5).astype(np.uint8) * 255
+            mask_image = Image.fromarray(mask_u8, mode="L")
+
+            base = np.asarray(pil.convert("RGB"), dtype=np.float32)
+            inside = mask_u8 > 0
+            cyan = np.zeros_like(base)
+            cyan[..., 1], cyan[..., 2] = 210, 255
+            overlay = base.copy()
+            overlay[inside] = 0.64 * base[inside] + 0.36 * cyan[inside]
+
+            try:
+                import cv2
+                contour = cv2.morphologyEx(
+                    inside.astype(np.uint8), cv2.MORPH_GRADIENT,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                ) > 0
+            except ImportError:
+                m = Image.fromarray(mask_u8, mode="L")
+                contour = (
+                    np.asarray(m.filter(ImageFilter.MaxFilter(3)), dtype=np.int16)
+                    > np.asarray(m.filter(ImageFilter.MinFilter(3)), dtype=np.int16)
                 )
-                st.session_state["unet_diagnostics"] = unet_diagnostics
-                mask_image = Image.fromarray((mask * 255).astype(np.uint8), mode="L")
-                base = np.asarray(original_224, dtype=np.float32)
-                alpha = (mask[..., None] * 0.38).astype(np.float32)
-                cyan = np.zeros_like(base)
-                cyan[..., 1] = 220
-                cyan[..., 2] = 255
-                segmentation_overlay = Image.fromarray(
-                    np.clip(base * (1.0 - alpha) + cyan * alpha, 0, 255).astype(np.uint8)
-                )
-                segmentation_status = "U-Net chargé"
+            contour_img = base.copy()
+            contour_img[contour] = [255, 255, 255]
+
+            segmentation_overlay = Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8))
+            contour_overlay = Image.fromarray(contour_img.astype(np.uint8))
         except Exception as exc:
-            st.warning(f"Segmentation U-Net indisponible : {exc}")
             st.session_state["unet_diagnostics"] = {"error": str(exc)}
+            st.warning(f"Segmentation U-Net indisponible : {exc}")
 
-        diagnostics = st.session_state.get("unet_diagnostics", {})
-        if diagnostics:
-            with st.expander("Diagnostic technique U-Net"):
-                if "error" in diagnostics:
-                    st.error(diagnostics["error"])
-                else:
-                    st.json(diagnostics)
-
-        # Grad-CAM explique les activations de VGG16 ; ce n'est pas un masque de lésion.
         try:
             target_class = "PNEUMONIA" if label == "PNEUMONIA" else "NORMAL"
-            _, gradcam_overlay, _, cam_segmentation_status = create_lung_gradcam(
+            _, gradcam_overlay, _, cam_status = create_lung_gradcam(
                 pil, target_class, style="precis",
                 unet_preprocess_mode=unet_preprocess_mode
             )
-            if cam_segmentation_status == "U-Net":
-                segmentation_status = "U-Net chargé"
-            elif segmentation_status == "Indisponible":
-                segmentation_status = "U-Net indisponible (Grad-CAM indépendant)"
         except Exception as exc:
-            cam_error = str(exc)
+            st.warning(f"Grad-CAM indisponible : {exc}")
+
+        st.markdown(
+            "<div class='panel'><div style='font-size:12px;color:#74dfff;font-weight:800;"
+            "letter-spacing:1px'>PULMOVISION · EXPLAINABLE CHEST IMAGING</div>"
+            "<div style='font-size:20px;font-weight:900;color:#fff;margin-top:4px'>"
+            "Lecture visuelle structurée</div><div style='font-size:12px;color:#b9cceb'>"
+            "L’image originale reste la référence. Chaque carte doit être comparée "
+            "à cette même radiographie.</div></div>",
+            unsafe_allow_html=True
+        )
 
         v1, v2 = st.columns(2, gap="large")
         with v1:
             with st.container(border=True):
                 st.markdown("**A · Radiographie originale**")
-                st.image(original_224, use_container_width=True)
-                st.caption("Image source adaptée au format du classificateur.")
+                st.image(pil, use_container_width=True)
+                st.caption("Image source — proportions originales conservées.")
         with v2:
             with st.container(border=True):
-                st.markdown("**B · Masque de segmentation U-Net**")
+                st.markdown("**B · Masque binaire U-Net**")
                 if mask_image is not None:
                     st.image(mask_image, use_container_width=True)
-                    st.caption("Blanc : pixels inclus dans le masque prédit ; noir : arrière-plan.")
+                    st.caption("Blanc : pixels prédits comme régions pulmonaires ; noir : extérieur du masque.")
                 else:
-                    st.warning("Masque indisponible. Vérifiez le modèle U-Net et son format d’entrée.")
+                    st.error("Aucune segmentation de substitution n’est affichée.")
 
         v3, v4 = st.columns(2, gap="large")
         with v3:
             with st.container(border=True):
-                st.markdown("**C · Segmentation superposée**")
-                if segmentation_overlay is not None:
-                    st.image(segmentation_overlay, use_container_width=True)
-                    st.caption("Superposition cyan du masque U-Net sur la radiographie.")
+                st.markdown("**C · Contour anatomique estimé**")
+                if contour_overlay is not None:
+                    st.image(contour_overlay, use_container_width=True)
+                    st.caption("Contour blanc : frontière du masque U-Net prédit, à vérifier anatomiquement.")
                 else:
-                    st.info("Disponible après chargement correct du modèle U-Net.")
+                    st.info("Contour indisponible sans masque U-Net.")
         with v4:
             with st.container(border=True):
-                st.markdown("**D · Grad-CAM – Explication VGG16**")
+                st.markdown("**D · Grad-CAM / LayerCAM VGG16**")
                 if gradcam_overlay is not None:
                     st.image(gradcam_overlay, use_container_width=True)
                     st.caption(
-                        "Les activations colorées indiquent les régions ayant contribué "
-                        "à la classe ciblée ; elles ne constituent pas des lésions confirmées."
+                        "Les couleurs représentent les contributions relatives du modèle à la classe ciblée ; "
+                        "elles ne confirment pas une lésion."
                     )
                 else:
-                    st.warning(f"Grad-CAM indisponible : {cam_error or 'Erreur inconnue'}")
+                    st.warning("Carte d’activation non disponible.")
+
+        if unet_diagnostics and "error" not in unet_diagnostics:
+            st.markdown("#### Contrôle technique U-Net")
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                st.metric("Couverture prédite", f"{unet_diagnostics.get('coverage', 0)*100:.1f}%")
+            with k2:
+                st.metric("Seuil", f"{unet_diagnostics.get('threshold', 0.5):.2f}")
+            with k3:
+                st.metric("Prétraitement", "RGB · [0,1]")
+            st.caption(
+                "La couverture indique la proportion de pixels inclus dans le masque. "
+                "Ce n’est ni le Dice, ni l’IoU, ni une mesure de précision anatomique."
+            )
+
+        with st.expander("Diagnostic technique détaillé"):
+            diag = st.session_state.get("unet_diagnostics", {})
+            if "error" in diag:
+                st.error(diag["error"])
+            else:
+                st.json(diag)
+            st.write(f"**État Grad-CAM :** {cam_status}")
+            info = st.session_state.get("cam_info")
+            if info:
+                st.write(f"**{info['zone']}** · {info['area']:.1f}% de la zone masquée analysée")
+                st.caption(
+                    "Le côté droit/gauche du patient n’est pas inféré automatiquement : "
+                    "il doit être vérifié avec le marqueur radiologique R/L."
+                )
 
         st.markdown("### 03 · Résultat algorithmique")
         r1, r2, r3 = st.columns(3)
         with r1:
-            st.metric("Classe prédite par VGG16", "PNEUMONIE" if label == "PNEUMONIA" else "NORMAL")
+            st.metric("Classe prédite VGG16", "PNEUMONIE" if label == "PNEUMONIA" else "NORMAL")
         with r2:
-            st.metric("Confiance indicative", f"{confidence * 100:.1f}%")
+            st.metric("Score indicatif du modèle", f"{confidence * 100:.1f}%")
         with r3:
-            st.metric("Segmentation", "U-Net exploitable" if mask_image is not None else "Indisponible")
-
-        export_cols = st.columns(3)
-        with export_cols[0]:
-            b = io.BytesIO()
-            original_224.save(b, format="PNG")
-            st.download_button(
-                "Télécharger l’original", data=b.getvalue(),
-                file_name="radiographie_originale.png", mime="image/png",
-                use_container_width=True
-            )
-        with export_cols[1]:
-            if mask_image is not None:
-                b = io.BytesIO()
-                mask_image.save(b, format="PNG")
-                st.download_button(
-                    "Télécharger le masque U-Net", data=b.getvalue(),
-                    file_name="masque_segmentation_unet.png", mime="image/png",
-                    use_container_width=True
-                )
-        with export_cols[2]:
-            if gradcam_overlay is not None:
-                b = io.BytesIO()
-                gradcam_overlay.save(b, format="PNG")
-                st.download_button(
-                    "Télécharger Grad-CAM", data=b.getvalue(),
-                    file_name="visualisation_gradcam.png", mime="image/png",
-                    use_container_width=True
-                )
+            st.metric("Segmentation U-Net", "Calculée" if mask_image is not None else "Indisponible")
 
         st.warning(
-            "AIDE À LA DÉCISION UNIQUEMENT — la prédiction VGG16 et la carte Grad-CAM "
-            "ne constituent pas un diagnostic médical. U-Net segmente les régions pulmonaires "
-            "et ne détecte pas à lui seul une pneumonie. Une interprétation et une validation "
-            "par un médecin radiologue sont indispensables."
+            "AIDE À LA DÉCISION — le score VGG16 n’est pas une probabilité clinique calibrée. "
+            "Grad-CAM/LayerCAM visualise les contributions du modèle et ne confirme pas une lésion. "
+            "U-Net prédit des régions pulmonaires ; son exactitude doit être évaluée sur des masques "
+            "annotés. La décision revient au médecin radiologue."
         )
+
+        exports = st.columns(4)
+        with exports[0]:
+            b = io.BytesIO(); pil.save(b, format="PNG")
+            st.download_button("Télécharger l’original", b.getvalue(),
+                               "pulmovision_radiographie_originale.png", "image/png",
+                               use_container_width=True)
+        with exports[1]:
+            if mask_image is not None:
+                b = io.BytesIO(); mask_image.save(b, format="PNG")
+                st.download_button("Télécharger le masque", b.getvalue(),
+                                   "pulmovision_masque_unet.png", "image/png",
+                                   use_container_width=True)
+        with exports[2]:
+            if contour_overlay is not None:
+                b = io.BytesIO(); contour_overlay.save(b, format="PNG")
+                st.download_button("Télécharger les contours", b.getvalue(),
+                                   "pulmovision_contours_unet.png", "image/png",
+                                   use_container_width=True)
+        with exports[3]:
+            if gradcam_overlay is not None:
+                b = io.BytesIO(); gradcam_overlay.save(b, format="PNG")
+                st.download_button("Télécharger Grad-CAM", b.getvalue(),
+                                   "pulmovision_gradcam_layercam.png", "image/png",
+                                   use_container_width=True)
+
 
 elif page == "Validation médicale":
     if not can_validate():
         st.error("Accès réservé au rôle Radiologue / Médecin.")
         st.stop()
+
     st.title("🛡️ Validation médicale")
-    st.caption("Le médecin examine le résultat IA et consigne sa décision.")
+    st.caption(
+        "Le radiologue compare la radiographie originale, le masque U-Net "
+        "et la carte d’activation VGG16 avant de consigner sa décision."
+    )
     rows = get_exams("WHERE status='À valider'")
     if not rows:
         st.success("Aucune analyse en attente.")
+
     for r in rows:
-        with st.expander(f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}"):
-            col1, col2 = st.columns([1.5,1], gap="large")
+        with st.expander(
+            f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}",
+            expanded=False
+        ):
+            im = image_from_blob(r["image_blob"])
+            col1, col2 = st.columns([1.55, 1], gap="large")
+
             with col1:
-                im = image_from_blob(r["image_blob"])
-                if im:
+                st.markdown("#### Imagerie de l’examen")
+                if im is None:
+                    st.error("Radiographie originale indisponible.")
+                else:
+                    # Originale et masque sont affichés dans le même repère source.
+                    unet_mask_img = None
+                    unet_overlay_img = None
+                    unet_contour_img = None
+                    unet_status = "U-Net indisponible"
                     try:
-                        target_class = "PNEUMONIA" if r["ai_result"] == "PNEUMONIA" else "NORMAL"
-                        original_cam, overlay_cam, cam_probability, segmentation_status = create_lung_gradcam(
-                            im, target_class, style="maquette"
+                        unet_path = find_lung_model()
+                        if unet_path is None:
+                            raise FileNotFoundError("Modèle U-Net introuvable.")
+                        unet = load_lung_unet(str(unet_path))
+                        mask, diag = predict_lung_mask(
+                            im, unet, output_size=(im.width, im.height),
+                            threshold=0.5, return_details=True,
+                            preprocess_mode="zero_one"
                         )
-                        render_gradcam_pair(original_cam, overlay_cam)
-                        st.caption(
-                            "Grad-CAM met en évidence les régions ayant contribué à la prédiction ; "
-                            "ce n'est ni une segmentation anatomique garantie ni une lésion confirmée."
-                            + ("" if segmentation_status == "U-Net" else
-                               f" {segmentation_status}.")
+                        mask_u8 = (mask > 0.5).astype(np.uint8) * 255
+                        unet_mask_img = Image.fromarray(mask_u8, mode="L")
+                        base = np.asarray(im.convert("RGB"), dtype=np.float32)
+                        inside = mask_u8 > 0
+                        cyan = np.zeros_like(base)
+                        cyan[..., 1], cyan[..., 2] = 210, 255
+                        over = base.copy()
+                        over[inside] = 0.64 * base[inside] + 0.36 * cyan[inside]
+                        try:
+                            import cv2
+                            edge = cv2.morphologyEx(
+                                inside.astype(np.uint8), cv2.MORPH_GRADIENT,
+                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                            ) > 0
+                        except ImportError:
+                            m = Image.fromarray(mask_u8, mode="L")
+                            edge = (
+                                np.asarray(m.filter(ImageFilter.MaxFilter(3)), dtype=np.int16)
+                                > np.asarray(m.filter(ImageFilter.MinFilter(3)), dtype=np.int16)
+                            )
+                        outline = base.copy()
+                        outline[edge] = [255, 255, 255]
+                        unet_overlay_img = Image.fromarray(np.clip(over, 0, 255).astype(np.uint8))
+                        unet_contour_img = Image.fromarray(outline.astype(np.uint8))
+                        unet_status = "Masque U-Net calculé — exactitude à vérifier"
+                    except Exception as unet_error:
+                        st.warning(f"U-Net indisponible : {unet_error}")
+
+                    try:
+                        target = "PNEUMONIA" if r["ai_result"] == "PNEUMONIA" else "NORMAL"
+                        _, cam_img, _, cam_status = create_lung_gradcam(
+                            im, target, style="precis", unet_preprocess_mode="zero_one"
                         )
                     except Exception as cam_error:
-                        st.image(im, caption="Radiographie originale", use_container_width=True)
-                        st.warning(f"Grad-CAM indisponible : {cam_error}")
+                        cam_img = None
+                        cam_status = f"Grad-CAM indisponible : {cam_error}"
+
+                    a, b = st.columns(2, gap="medium")
+                    with a:
+                        st.markdown("**A · Radiographie originale**")
+                        st.image(im, use_container_width=True)
+                    with b:
+                        st.markdown("**B · Masque binaire U-Net**")
+                        if unet_mask_img is not None:
+                            st.image(unet_mask_img, use_container_width=True)
+                        else:
+                            st.warning("Masque non disponible.")
+                    c, d = st.columns(2, gap="medium")
+                    with c:
+                        st.markdown("**C · Contour pulmonaire estimé**")
+                        if unet_contour_img is not None:
+                            st.image(unet_contour_img, use_container_width=True)
+                        else:
+                            st.info("Contour non disponible.")
+                    with d:
+                        st.markdown("**D · Grad-CAM / LayerCAM VGG16**")
+                        if cam_img is not None:
+                            st.image(cam_img, use_container_width=True)
+                        else:
+                            st.warning(cam_status)
+
+                    st.caption(
+                        f"{unet_status}. {cam_status}. Le masque U-Net est une prédiction "
+                        "anatomique à contrôler ; Grad-CAM montre les activations du classificateur, "
+                        "pas des lésions confirmées."
+                    )
+                    if unet_overlay_img is not None:
+                        with st.expander("Afficher la superposition cyan U-Net"):
+                            st.image(unet_overlay_img, use_container_width=True)
+                            st.caption("Cyan : région incluse dans le masque U-Net prédit.")
             with col2:
-                st.write(f"**Résultat IA :** {r['ai_result']}")
-                st.write(f"**Confiance IA :** {(r['probability'] or 0)*100:.1f}%")
-                corrected = st.selectbox("Conclusion médicale", ["NORMAL","PNEUMONIA","Indéterminé"], key=f"corr_{r['id']}")
-                comment = st.text_area("Commentaire du médecin", key=f"comment_{r['id']}")
-                action = st.radio("Décision", ["Valider","À revoir","Rejeter"], horizontal=True, key=f"action_{r['id']}")
-                if st.button("Enregistrer la décision", key=f"save_{r['id']}", type="primary"):
-                    status = {"Valider":"Validé","À revoir":"À revoir","Rejeter":"Rejeté"}[action]
-                    with db() as con:
-                        con.execute("""UPDATE exams SET status=?,doctor_comment=?,corrected_result=?,
-                            validated_by=?,validated_at=? WHERE id=?""",
-                            (status, comment, corrected, USER["id"], datetime.now().isoformat(timespec="seconds"), r["id"]))
-                    audit("Validation médicale", f"RA-{r['id']} : {status} / {corrected}")
-                    st.success("Décision médicale enregistrée.")
-                    st.rerun()
+                st.markdown("#### Résultat algorithmique")
+                st.write(f"**Classe VGG16 :** {r['ai_result'] or 'Non disponible'}")
+                st.write(f"**Score indicatif :** {(r['probability'] or 0)*100:.1f}%")
+                st.caption(
+                    "Le score n’est pas une probabilité clinique calibrée. "
+                    "La décision médicale doit reposer sur l’examen radiologique."
+                )
+                st.markdown("#### Conclusion du médecin")
+                corrected = st.selectbox(
+                    "Conclusion médicale",
+                    ["— Sélectionner —", "NORMAL", "PNEUMONIA", "Indéterminé"],
+                    index=0, key=f"corr_{r['id']}"
+                )
+                observations = st.text_area(
+                    "Observations anatomiques",
+                    key=f"obs_{r['id']}",
+                    placeholder="Décrire les observations radiologiques...",
+                    height=100
+                )
+                comment = st.text_area(
+                    "Commentaire du médecin",
+                    key=f"comment_{r['id']}",
+                    placeholder="Commentaire ou justification...",
+                    height=90
+                )
+                action = st.radio(
+                    "Décision", ["À revoir", "Valider", "Rejeter"],
+                    horizontal=True, key=f"action_{r['id']}"
+                )
+                confirmed = st.checkbox(
+                    "Je confirme avoir examiné personnellement les images.",
+                    key=f"confirm_{r['id']}"
+                )
+                if st.button(
+                    "Enregistrer la décision médicale",
+                    key=f"save_{r['id']}", type="primary",
+                    use_container_width=True
+                ):
+                    if corrected == "— Sélectionner —":
+                        st.error("Sélectionnez une conclusion médicale.")
+                    elif not confirmed:
+                        st.error("Confirmez l’examen personnel des images.")
+                    else:
+                        status = {
+                            "Valider": "Validé",
+                            "À revoir": "À revoir",
+                            "Rejeter": "Rejeté"
+                        }[action]
+                        parts = []
+                        if observations.strip():
+                            parts.append("OBSERVATIONS ANATOMIQUES :\n" + observations.strip())
+                        if comment.strip():
+                            parts.append("COMMENTAIRE DU MÉDECIN :\n" + comment.strip())
+                        stored_comment = "\n\n".join(parts)
+                        with db() as con:
+                            con.execute(
+                                """UPDATE exams SET status=?,doctor_comment=?,corrected_result=?,
+                                   validated_by=?,validated_at=? WHERE id=?""",
+                                (
+                                    status, stored_comment, corrected, USER["id"],
+                                    datetime.now().isoformat(timespec="seconds"), r["id"]
+                                )
+                            )
+                        audit("Validation médicale", f"RA-{r['id']} : {status} / {corrected}")
+                        st.success("Décision médicale enregistrée.")
+                        st.rerun()
 
 elif page == "Galerie":
     st.title("🖼️ Galerie des radiographies")
@@ -7753,3 +7864,4 @@ elif page == "Paramètres":
 # --------------------------- FOOTER ---------------------------
 st.divider()
 st.caption("PULMOVISION AI · Aide à la décision radiologique · Une sortie IA ne remplace jamais l'interprétation et la validation d'un professionnel de santé.")
+
