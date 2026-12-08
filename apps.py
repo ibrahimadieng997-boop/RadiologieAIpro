@@ -7712,47 +7712,224 @@ elif page == "Validation médicale":
     if not can_validate():
         st.error("Accès réservé au rôle Radiologue / Médecin.")
         st.stop()
+
     st.title("🛡️ Validation médicale")
-    st.caption("Le médecin examine le résultat IA et consigne sa décision.")
+    st.caption("Le médecin examine séparément l'image, la segmentation U-Net et l'explication Grad-CAM avant de consigner sa décision.")
+
     rows = get_exams("WHERE status='À valider'")
     if not rows:
         st.success("Aucune analyse en attente.")
+
     for r in rows:
-        with st.expander(f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}"):
-            col1, col2 = st.columns([1.5,1], gap="large")
+        with st.expander(
+            f"RA-{r['id']:04d} · {r['patient_code']} · {r['ai_result']} · {r['created_at'][:16]}",
+            expanded=False
+        ):
+            im = image_from_blob(r["image_blob"])
+            col1, col2 = st.columns([1.55, 1], gap="large")
+
             with col1:
-                im = image_from_blob(r["image_blob"])
-                if im:
+                st.markdown("#### Imagerie de l'examen")
+                if im is None:
+                    st.error("L'image originale de cet examen est indisponible.")
+                else:
+                    # Trois vues distinctes : original, masque U-Net, Grad-CAM.
+                    img_a, img_b = st.columns(2, gap="medium")
+                    with img_a:
+                        st.markdown("**Radiographie originale**")
+                        display_pulmo_image(im)
+
+                    with img_b:
+                        st.markdown("**Explication Grad-CAM VGG16**")
+                        try:
+                            target_class = (
+                                "PNEUMONIA"
+                                if r["ai_result"] == "PNEUMONIA"
+                                else "NORMAL"
+                            )
+                            _, overlay_cam, _, cam_status = create_lung_gradcam(
+                                im, target_class, style="precis",
+                                unet_preprocess_mode="zero_one"
+                            )
+                            display_pulmo_image(overlay_cam)
+                            st.caption(
+                                "Carte d'activation liée à la prédiction VGG16. "
+                                "Elle ne constitue pas une preuve de lésion."
+                            )
+                        except Exception as cam_error:
+                            st.warning(f"Grad-CAM indisponible : {cam_error}")
+
+                    st.markdown("**Segmentation anatomique U-Net**")
                     try:
-                        target_class = "PNEUMONIA" if r["ai_result"] == "PNEUMONIA" else "NORMAL"
-                        original_cam, overlay_cam, cam_probability, segmentation_status = create_lung_gradcam(
-                            im, target_class, style="maquette"
+                        unet_path_validation = find_lung_model()
+                        if unet_path_validation is None:
+                            st.warning("Modèle U-Net introuvable : masque non disponible.")
+                        else:
+                            unet_validation = load_lung_unet(str(unet_path_validation))
+                            validation_mask, validation_diag = predict_lung_mask(
+                                im,
+                                unet_validation,
+                                output_size=(224, 224),
+                                threshold=0.5,
+                                return_details=True,
+                                preprocess_mode="zero_one"
+                            )
+                            mask_preview = Image.fromarray(
+                                (validation_mask * 255).astype(np.uint8), mode="L"
+                            )
+                            original_preview = ImageOps.fit(
+                                im.convert("RGB"), (224, 224),
+                                method=Image.Resampling.LANCZOS
+                            )
+                            base = np.asarray(original_preview, dtype=np.float32)
+                            alpha = (validation_mask[..., None] * 0.30).astype(np.float32)
+                            cyan = np.zeros_like(base)
+                            cyan[..., 1] = 205
+                            cyan[..., 2] = 245
+                            overlay_array = base * (1.0 - alpha) + cyan * alpha
+
+                            try:
+                                import cv2
+                                boundary = cv2.morphologyEx(
+                                    validation_mask.astype(np.uint8),
+                                    cv2.MORPH_GRADIENT,
+                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+                                ) > 0
+                                overlay_array[boundary] = (
+                                    0.20 * overlay_array[boundary]
+                                    + 0.80 * np.array([235, 250, 255])
+                                )
+                            except ImportError:
+                                pass
+
+                            overlay_preview = Image.fromarray(
+                                np.clip(overlay_array, 0, 255).astype(np.uint8)
+                            )
+                            mask_col, overlay_col = st.columns(2, gap="medium")
+                            with mask_col:
+                                st.caption("Masque binaire prédit")
+                                display_pulmo_image(mask_preview)
+                            with overlay_col:
+                                st.caption("Masque superposé à la radiographie")
+                                display_pulmo_image(overlay_preview)
+
+                            st.caption(
+                                f"Couverture du masque après post-traitement : "
+                                f"{validation_diag.get('coverage', 0) * 100:.1f}% "
+                                "des pixels. Cette mesure n'est pas un score Dice "
+                                "et ne valide pas l'exactitude anatomique."
+                            )
+                    except Exception as unet_error:
+                        st.warning(f"Segmentation U-Net indisponible : {unet_error}")
+
+                    with st.expander("Diagnostic technique des modèles"):
+                        st.write(f"Résultat VGG16 enregistré : **{r['ai_result']}**")
+                        st.write(
+                            "Score VGG16 enregistré : "
+                            f"**{(r['probability'] or 0) * 100:.1f}%**"
                         )
-                        render_gradcam_pair(original_cam, overlay_cam)
                         st.caption(
-                            "Grad-CAM met en évidence les régions ayant contribué à la prédiction ; "
-                            "ce n'est ni une segmentation anatomique garantie ni une lésion confirmée."
-                            + ("" if segmentation_status == "U-Net" else
-                               f" {segmentation_status}.")
+                            "Le score du classificateur n'est pas une probabilité "
+                            "clinique calibrée. La carte Grad-CAM explique une "
+                            "contribution du modèle, pas une lésion confirmée."
                         )
-                    except Exception as cam_error:
-                        st.image(im, caption="Radiographie originale", use_container_width=True)
-                        st.warning(f"Grad-CAM indisponible : {cam_error}")
+
             with col2:
-                st.write(f"**Résultat IA :** {r['ai_result']}")
-                st.write(f"**Confiance IA :** {(r['probability'] or 0)*100:.1f}%")
-                corrected = st.selectbox("Conclusion médicale", ["NORMAL","PNEUMONIA","Indéterminé"], key=f"corr_{r['id']}")
-                comment = st.text_area("Commentaire du médecin", key=f"comment_{r['id']}")
-                action = st.radio("Décision", ["Valider","À revoir","Rejeter"], horizontal=True, key=f"action_{r['id']}")
-                if st.button("Enregistrer la décision", key=f"save_{r['id']}", type="primary"):
-                    status = {"Valider":"Validé","À revoir":"À revoir","Rejeter":"Rejeté"}[action]
-                    with db() as con:
-                        con.execute("""UPDATE exams SET status=?,doctor_comment=?,corrected_result=?,
-                            validated_by=?,validated_at=? WHERE id=?""",
-                            (status, comment, corrected, USER["id"], datetime.now().isoformat(timespec="seconds"), r["id"]))
-                    audit("Validation médicale", f"RA-{r['id']} : {status} / {corrected}")
-                    st.success("Décision médicale enregistrée.")
-                    st.rerun()
+                st.markdown("#### Résultat algorithmique")
+                st.write(f"**Résultat IA :** {r['ai_result'] or 'Non disponible'}")
+                st.write(
+                    f"**Score VGG16 :** {(r['probability'] or 0) * 100:.1f}%"
+                )
+                st.caption(
+                    "Résultat algorithmique indicatif, à interpréter avec l'image "
+                    "et le contexte clinique."
+                )
+
+                st.markdown("#### Conclusion du médecin")
+                corrected = st.selectbox(
+                    "Conclusion médicale *",
+                    ["— Sélectionner une conclusion —", "NORMAL", "PNEUMONIA", "Indéterminé"],
+                    index=0,
+                    key=f"corr_v2_{r['id']}"
+                )
+                observations = st.text_area(
+                    "Observations anatomiques",
+                    key=f"anatomy_v2_{r['id']}",
+                    placeholder=(
+                        "Décrire les observations radiologiques pertinentes, "
+                        "les limites de l'image ou les éléments à contrôler..."
+                    ),
+                    height=110
+                )
+                comment = st.text_area(
+                    "Commentaire du médecin",
+                    key=f"comment_v2_{r['id']}",
+                    placeholder="Ajouter le commentaire ou la justification médicale...",
+                    height=100
+                )
+                action = st.radio(
+                    "Décision sur l'examen",
+                    ["Valider", "À revoir", "Rejeter"],
+                    index=1,
+                    horizontal=True,
+                    key=f"action_v2_{r['id']}"
+                )
+                confirm_review = st.checkbox(
+                    "Je confirme avoir examiné personnellement les images et les informations de cet examen.",
+                    key=f"confirm_v2_{r['id']}"
+                )
+
+                if st.button(
+                    "Enregistrer la décision médicale",
+                    key=f"save_v2_{r['id']}",
+                    type="primary",
+                    use_container_width=True
+                ):
+                    if corrected == "— Sélectionner une conclusion —":
+                        st.error("Veuillez sélectionner une conclusion médicale avant de continuer.")
+                    elif not confirm_review:
+                        st.error("Veuillez confirmer l'examen personnel des images.")
+                    else:
+                        status = {
+                            "Valider": "Validé",
+                            "À revoir": "À revoir",
+                            "Rejeter": "Rejeté"
+                        }[action]
+
+                        # Le schéma existant possède un seul champ doctor_comment.
+                        # On y conserve les observations et le commentaire avec des libellés.
+                        stored_comment_parts = []
+                        if observations.strip():
+                            stored_comment_parts.append(
+                                "OBSERVATIONS ANATOMIQUES :\n" + observations.strip()
+                            )
+                        if comment.strip():
+                            stored_comment_parts.append(
+                                "COMMENTAIRE DU MÉDECIN :\n" + comment.strip()
+                            )
+                        stored_comment = "\n\n".join(stored_comment_parts)
+
+                        with db() as con:
+                            con.execute(
+                                """UPDATE exams
+                                   SET status=?, doctor_comment=?, corrected_result=?,
+                                       validated_by=?, validated_at=?
+                                   WHERE id=?""",
+                                (
+                                    status,
+                                    stored_comment,
+                                    corrected,
+                                    USER["id"],
+                                    datetime.now().isoformat(timespec="seconds"),
+                                    r["id"]
+                                )
+                            )
+                        audit(
+                            "Validation médicale",
+                            f"RA-{r['id']} : {status} / {corrected}"
+                        )
+                        st.success("Décision médicale enregistrée.")
+                        st.rerun()
 
 elif page == "Galerie":
     st.title("🖼️ Galerie des radiographies")
@@ -7932,4 +8109,3 @@ elif page == "Paramètres":
 # --------------------------- FOOTER ---------------------------
 st.divider()
 st.caption("PULMOVISION AI · Aide à la décision radiologique · Une sortie IA ne remplace jamais l'interprétation et la validation d'un professionnel de santé.")
-
