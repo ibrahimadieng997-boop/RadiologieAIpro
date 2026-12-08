@@ -6492,6 +6492,26 @@ def pil_to_b64(img, fmt="JPEG"):
     img.convert("RGB").save(buf, format=fmt, quality=92)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
+
+def display_pil_image(img, caption=None):
+    """Affiche une image PIL en Base64, sans URL média Streamlit."""
+    if img is None:
+        st.warning("Image indisponible.")
+        return
+    buffer = io.BytesIO()
+    image = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
+    image.save(buffer, format="PNG", optimize=True)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    st.markdown(
+        f"<img src='data:image/png;base64,{encoded}' "
+        "style='display:block;width:100%;height:auto;object-fit:contain;"
+        "border-radius:10px;background:#020916;margin:0 auto;' "
+        "alt='Image de radiologie'>",
+        unsafe_allow_html=True
+    )
+    if caption:
+        st.caption(caption)
+
 def img_to_data_uri(path: Path) -> str:
     """Convertit une image locale en data-URI pour l'intégrer dans le HTML d'une carte."""
     if not path.exists():
@@ -7403,13 +7423,13 @@ elif page == "Analyse patient":
         with v1:
             with st.container(border=True):
                 st.markdown("**A · Radiographie originale**")
-                st.image(pil, use_container_width=True)
+                display_pil_image(pil)
                 st.caption("Image source — proportions originales conservées.")
         with v2:
             with st.container(border=True):
                 st.markdown("**B · Masque binaire U-Net**")
                 if mask_image is not None:
-                    st.image(mask_image, use_container_width=True)
+                    display_pil_image(mask_image)
                     st.caption("Blanc : pixels prédits comme régions pulmonaires ; noir : extérieur du masque.")
                 else:
                     st.error("Aucune segmentation de substitution n’est affichée.")
@@ -7419,7 +7439,7 @@ elif page == "Analyse patient":
             with st.container(border=True):
                 st.markdown("**C · Contour anatomique estimé**")
                 if contour_overlay is not None:
-                    st.image(contour_overlay, use_container_width=True)
+                    display_pil_image(contour_overlay)
                     st.caption("Contour blanc : frontière du masque U-Net prédit, à vérifier anatomiquement.")
                 else:
                     st.info("Contour indisponible sans masque U-Net.")
@@ -7427,7 +7447,7 @@ elif page == "Analyse patient":
             with st.container(border=True):
                 st.markdown("**D · Grad-CAM / LayerCAM VGG16**")
                 if gradcam_overlay is not None:
-                    st.image(gradcam_overlay, use_container_width=True)
+                    display_pil_image(gradcam_overlay)
                     st.caption(
                         "Les couleurs représentent les contributions relatives du modèle à la classe ciblée ; "
                         "elles ne confirment pas une lésion."
