@@ -1007,16 +1007,17 @@ if page == "Accueil":
 
     left, center, right = st.columns([0.72,1.55,1.0], gap="small")
     with left:
-        st.markdown("<div class='panel'><h4>Parcours d’analyse</h4>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("Parcours d’analyse")
         for n, title, sub in [("1","Importation","Image thoracique"),("2","Prétraitement","224 × 224"),("3","Prédiction","VGG16"),("4","Explication","Grad-CAM"),("5","Validation","Médecin")]:
             st.markdown(f"<div style='padding:8px 2px;border-bottom:1px solid #173b6c'><span style='color:#42e5a7;font-weight:900'>{n}</span> &nbsp;<b style='color:#f4f8ff;font-size:11px'>{title}</b><br><span style='color:#9dbde8;font-size:10px;margin-left:22px'>{sub}</span></div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
         if st.button("▶ Nouvelle analyse", type="primary", use_container_width=True):
             st.session_state["quick_page"] = "Analyse patient"
             st.rerun()
 
     with center:
-        st.markdown("<div class='panel'><h3>🩻 Radiographie originale & localisation Grad-CAM</h3>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("🩻 Radiographie originale & localisation Grad-CAM")
         if latest:
             im = image_from_blob(latest["image_blob"])
             if im:
@@ -1045,10 +1046,10 @@ if page == "Accueil":
                 st.warning("L’image de cet examen ne peut pas être affichée.")
         else:
             st.markdown("<div style='padding:42px 8px;text-align:center;border:1px dashed #2867a8;border-radius:12px;background:#071a38;color:#b8d4ff'>🩻<br><br><b>Aucune radiographie enregistrée</b><br><span style='font-size:11px'>L’image et sa carte Grad-CAM apparaîtront après la première analyse.</span></div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-
+ 
     with right:
-        st.markdown("<div class='panel'><h4>Résultat de l’analyse IA</h4>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.subheader("Résultat de l’analyse IA")
         if latest:
             label = latest["ai_result"] or "Non disponible"
             conf = (latest["probability"] or 0) * 100
@@ -1061,13 +1062,12 @@ if page == "Accueil":
             st.caption("Résultat algorithmique à confirmer par un médecin.")
         else:
             st.markdown("<div style='padding:32px 6px;text-align:center;color:#b8d4ff'>En attente d’une radiographie pour afficher le résultat du modèle.</div>", unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
         if st.button("🩺 Soumettre au médecin", use_container_width=True):
             st.session_state["quick_page"] = "Validation médicale"
             st.rerun()
 
     # ---------- CARTES DES TROIS ESPACES PROFESSIONNELS (style maquette) ----------
-    # Chaque carte = un st.container(key=...) stylé en CSS (voir bloc STYLE),
+    # Chaque carte = un st.container Streamlit avec son contenu HTML autonome,
     # avec titre + photo à gauche + liste à droite + bouton « Accéder » en bas à droite.
     # Nécessite Streamlit >= 1.39.
     st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
@@ -1109,7 +1109,7 @@ if page == "Accueil":
 
     for card in role_cards:
         with card["column"]:
-            with st.container(key=card["ckey"]):
+            with st.container():
                 uri = img_to_data_uri(card["image"])
                 image_html = f"<div class='rc-img'><img src='{uri}' alt=''></div>" if uri else ""
                 items_html = "".join(f"<div class='rc-item'><b>✓</b><span>{it}</span></div>" for it in card["items"])
