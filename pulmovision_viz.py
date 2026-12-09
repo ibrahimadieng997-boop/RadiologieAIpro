@@ -49,7 +49,16 @@ GREEN = "#22e6a4"
 ALERT = "#ff4d6d"
 GOLD = "#ffd24a"
 
+from pathlib import Path as _Path
 from matplotlib import font_manager as _fm
+# Polices embarquées (assets/fonts) : rendu identique sur Streamlit Cloud.
+for _dir in (_Path(__file__).parent / "assets" / "fonts", _Path(__file__).parent / "fonts"):
+    if _dir.is_dir():
+        for _f in list(_dir.glob("*.otf")) + list(_dir.glob("*.ttf")):
+            try:
+                _fm.fontManager.addfont(str(_f))
+            except Exception:
+                pass
 _avail = {f.name for f in _fm.fontManager.ttflist}
 plt.rcParams["font.family"] = [f for f in ("Inter", "DM Sans", "Segoe UI", "Arial", "DejaVu Sans") if f in _avail] or ["sans-serif"]
 plt.rcParams["axes.unicode_minus"] = False
