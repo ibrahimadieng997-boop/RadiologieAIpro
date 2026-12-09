@@ -91,7 +91,17 @@ def render_clinical_viz(
         grad_model_fn=grad_model_fn,
     )
     meta = meta or {}
-    # Convertir en PNG autonome évite les problèmes de décodage de certains objets PIL dans Streamlit.\n    report_image = viz_module.figure_report(result, meta, width_px=2000)\n    report_png = pil_to_png_bytes(report_image, optimize=True)\n    st.image(report_png, caption="Planche multimodale PULMOVISION — radiographie, U-Net et LayerCAM",\n             use_container_width=True)\n
+    # Convertir en PNG autonome et afficher explicitement la planche.
+    report_image = viz_module.figure_report(result, meta, width_px=2000)
+    report_png = pil_to_png_bytes(report_image, optimize=True)
+    if not report_png:
+        raise ValueError("La planche PULMOVISION a été générée vide.")
+    st.image(
+        report_png,
+        caption="Planche multimodale PULMOVISION — radiographie, U-Net et LayerCAM",
+        use_container_width=True,
+    )
+
     if result.get("seg_warn"):
         st.warning(result["seg_warn"])
     if result.get("seen", 1.0) < 0.95:
