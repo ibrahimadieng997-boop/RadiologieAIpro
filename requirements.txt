@@ -1,0 +1,10 @@
+# Dépendances du module de visualisation PULMOVISION
+streamlit
+numpy
+pandas
+Pillow
+matplotlib
+opencv-python-headless
+scipy
+scikit-image
+tensorflow
