@@ -2,7 +2,7 @@ streamlit
 tensorflow==2.16.1
 keras==3.16.0
 numpy<2
-pandas
+pandas<3
 pillow
 reportlab
 opencv-python-headless
