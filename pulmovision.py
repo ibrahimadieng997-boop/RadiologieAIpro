@@ -240,39 +240,100 @@ def _norm01(a):
 
 
 def compute_layercam(pil: Image.Image, grad_model, target="PNEUMONIA"):
+    """
+    Calcule LayerCAM pour la classe demandée.
+
+    Convention attendue :
+      - sigmoid : 0 = NORMAL, 1 = PNEUMONIA ;
+      - softmax à 2 sorties : [NORMAL, PNEUMONIA].
+
+    La carte représente les contributions du modèle à la classe cible,
+    et non une localisation médicale de lésions.
+    """
     import tensorflow as tf
     from tensorflow.keras.applications.vgg16 import preprocess_input
 
+    target = str(target).strip().upper()
+    if target not in {"NORMAL", "PNEUMONIA"}:
+        raise ValueError(f"Classe Grad-CAM inconnue : {target}")
+
     fitted = ImageOps.fit(pil.convert("RGB"), (224, 224))
     arr = preprocess_input(np.asarray(fitted, np.float32)[None])
-    eps, fused, prob = 1e-6, np.zeros((224, 224), np.float32), None
+    eps = tf.keras.backend.epsilon()
+    fused = np.zeros((224, 224), np.float32)
+    pneumonia_probability = None
+
     for dy, dx in SHIFTS:
-        x = tf.convert_to_tensor(np.roll(arr, (dy, dx), axis=(1, 2)))
+        # Translation avec remplissage neutre, sans effet de bord circulaire.
+        shifted = cv2.warpAffine(
+            arr[0],
+            np.float32([[1, 0, dx], [0, 1, dy]]),
+            (224, 224),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )[None, ...]
+        x = tf.convert_to_tensor(shifted)
+
         with tf.GradientTape() as tape:
             c3, c4, c5, out = grad_model(x, training=False)
-            if int(out.shape[-1]) == 1:
-                p = out[:, 0]
-                pneu = p
-                logit = tf.math.log(p + eps) - tf.math.log(1.0 - p + eps)
-                score = logit if target == "PNEUMONIA" else -logit
-            elif int(out.shape[-1]) == 2:
-                idx = 1 if target == "PNEUMONIA" else 0
-                p = out[:, idx]
-                pneu = out[:, 1]
-                score = tf.math.log(p + eps) - tf.math.log(1.0 - p + eps)
+            n_outputs = int(out.shape[-1])
+
+            if n_outputs == 1:
+                # Sigmoid : la sortie représente P(PNEUMONIA).
+                p_pneu = tf.clip_by_value(out[:, 0], eps, 1.0 - eps)
+                p_target = p_pneu if target == "PNEUMONIA" else (1.0 - p_pneu)
+                pneumonia_tensor = p_pneu
+            elif n_outputs == 2:
+                # Softmax : ordre supposé [NORMAL, PNEUMONIA].
+                tf.debugging.assert_greater_equal(
+                    out, tf.cast(-1e-5, out.dtype),
+                    message="La sortie à deux classes doit être une probabilité softmax."
+                )
+                tf.debugging.assert_less_equal(
+                    out, tf.cast(1.00001, out.dtype),
+                    message="La sortie à deux classes doit être une probabilité softmax."
+                )
+                idx = 0 if target == "NORMAL" else 1
+                p_target = tf.clip_by_value(out[:, idx], eps, 1.0 - eps)
+                pneumonia_tensor = tf.clip_by_value(out[:, 1], eps, 1.0 - eps)
             else:
-                raise ValueError("Sortie du classificateur non prise en charge.")
-        grads = tape.gradient(score, [c3, c4, c5])
+                raise ValueError(
+                    f"Sortie du classificateur non prise en charge : {n_outputs} neurones."
+                )
+
+            # Le log-odds de la classe cible donne le gradient de la classe expliquée.
+            target_log_odds = tf.math.log(p_target) - tf.math.log(1.0 - p_target)
+
+        grads = tape.gradient(target_log_odds, [c3, c4, c5])
         if any(g is None for g in grads):
-            raise ValueError("Gradients indisponibles.")
-        if prob is None:
-            prob = float(pneu.numpy().reshape(-1)[0])
+            raise ValueError(
+                f"Gradients indisponibles pour {target}. "
+                "Vérifier la connexion entre VGG16 et la tête de classification."
+            )
+
+        if pneumonia_probability is None:
+            pneumonia_probability = float(pneumonia_tensor.numpy().reshape(-1)[0])
+
         acc = np.zeros((224, 224), np.float32)
-        for act, g, wgt in zip((c3, c4, c5), grads, LAYER_WEIGHTS):
-            cam = tf.nn.relu(tf.reduce_sum(tf.nn.relu(g) * act, axis=-1))[0].numpy()
-            acc += wgt * _resize_f(_norm01(cam), (224, 224))
-        fused += np.roll(acc, (-dy, -dx), axis=(0, 1)) / len(SHIFTS)
-    return _norm01(fused), prob
+        for act, grad, weight in zip((c3, c4, c5), grads, LAYER_WEIGHTS):
+            layer_cam = tf.nn.relu(
+                tf.reduce_sum(tf.nn.relu(grad) * act, axis=-1)
+            )[0].numpy()
+            acc += weight * _resize_f(_norm01(layer_cam), (224, 224))
+
+        # Replacer la carte dans le repère non translaté.
+        restored = cv2.warpAffine(
+            acc,
+            np.float32([[1, 0, -dx], [0, 1, -dy]]),
+            (224, 224),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        fused += restored / len(SHIFTS)
+
+    return _norm01(fused), pneumonia_probability
 
 
 # ----------------------------------------------------------------------------
@@ -374,7 +435,7 @@ def analyze(pil: Image.Image, clf_model, unet_model, grad_model=None,
 
     return dict(
         base=base, H=H, W=W, scale=scale,
-        label=label, conf=conf, p_pneu=p_pneu,
+        label=label, explained_class=label, conf=conf, p_pneu=p_pneu,
         class_scores={"NORMAL": p_normal, "PNEUMONIA": p_pneumonia},
         masks={"D": mR, "G": mL, "all": lungs}, contours=contours, unet_prob=uprob,
         segmentation_qc={
@@ -612,7 +673,7 @@ def figure_report(r: dict, meta: dict | None = None, width_px: int = 3200) -> Im
     titles = [
         ("Radiographie originale", "contraste adapté (CLAHE), affichage seul"),
         ("Segmentation U-Net", f"D {r['lung_area_pct']['D']:.1f} %  ·  G {r['lung_area_pct']['G']:.1f} % de l'image"),
-        ("Grad-CAM dans les poumons", "intensité relative, hors poumons masquée"),
+        (f"Grad-CAM — contribution à {r['label']}", "intensité relative, hors poumons masquée"),
         ("Répartition par zone", "part de l'activation totale, 6 zones"),
     ]
     drawers = [draw_original, draw_segmentation, draw_heat_only, draw_zone_map]
