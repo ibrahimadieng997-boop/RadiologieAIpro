@@ -1,1 +1,10 @@
-streamlit\ntensorflow\nnumpy\npandas\nPillow\nmatplotlib\nopencv-python-headless\nreportlab\n
+streamlit>=1.39,<2
+tensorflow>=2.16,<2.21
+numpy
+pandas
+Pillow
+matplotlib
+opencv-python-headless
+scipy
+scikit-image
+reportlab
