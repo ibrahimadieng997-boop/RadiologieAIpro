@@ -5016,7 +5016,6 @@
 # # --------------------------- FOOTER ---------------------------
 # st.divider()
 # st.caption("PULMOVISION AI · Aide à la décision radiologique · Une sortie IA ne remplace jamais l'interprétation et la validation d'un professionnel de santé.")
-
 from __future__ import annotations
 
 import os
@@ -8253,8 +8252,11 @@ elif page == "Analyse patient":
         cache_key = st.session_state.get("last_exam_cache_key", "last")
         meta = {
             "patient": st.session_state.get("last_patient_code", ""),
-            "exam": "Nouvelle analyse",
+            "exam": st.session_state.get("last_exam_id", "") or
+                    st.session_state.get("last_exam_cache_key", "Nouvelle analyse"),
             "date": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "vgg_version": "VGG16",
+            "unet_version": "U-Net",
         }
         render_clinical_viz(
             pil,
@@ -8277,7 +8279,7 @@ elif page == "Analyse patient":
         with r1:
             st.metric("Classe prédite VGG16", "PNEUMONIE" if label == "PNEUMONIA" else "NORMAL")
         with r2:
-            st.metric("Confiance du modèle*", f"{confidence * 100:.1f}%")
+            st.metric("Score du modèle (non calibré)", f"{confidence:.3f}")
         st.caption("* Score de sortie du modèle pour la classe retenue ; il ne représente pas une probabilité clinique calibrée.")
         with r3:
             qc = visual_result.get("segmentation_qc", {})
@@ -8619,4 +8621,5 @@ elif page == "Paramètres":
 # --------------------------- FOOTER ---------------------------
 st.divider()
 st.caption("PULMOVISION AI · Aide à la décision radiologique · Une sortie IA ne remplace jamais l'interprétation et la validation d'un professionnel de santé.")
+
 
