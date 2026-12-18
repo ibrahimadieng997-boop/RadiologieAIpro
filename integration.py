@@ -307,6 +307,19 @@ def render_clinical_viz(
     st.caption(
         "Zone d'activation maximale : " + str(viz_module.summary_text(result))
     )
+    st.caption(
+        "Les six parts sont calculées sur l’activation située à l’intérieur des masques pulmonaires. "
+        "Leur somme est normalisée à 100 % ; de légers écarts visuels viennent des arrondis. "
+        "Cette répartition ne mesure pas une lésion."
+    )
+    if meta:
+        trace = []
+        for label, key in (("Examen", "exam"), ("Date", "date"),
+                           ("VGG16", "vgg_version"), ("U-Net", "unet_version")):
+            if meta.get(key):
+                trace.append(f"**{label} :** {meta[key]}")
+        if trace:
+            st.markdown(" · ".join(trace))
     if show_metrics:
         _render_class_scores(st, result)
         _render_quality_metrics(st, result)
